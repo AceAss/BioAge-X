@@ -148,6 +148,8 @@ def parse_series_matrix(
 
     with _open_text(path) as fh:
         for raw in fh:
+            if not raw.strip():
+                continue
             if not in_table:
                 if raw.startswith(TABLE_BEGIN):
                     in_table = True

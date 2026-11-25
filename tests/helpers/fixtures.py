@@ -96,5 +96,5 @@ def write_series_matrix(path: Path, ages: List[object], probes: Dict[str, List[o
         with gzip.open(path, "wb") as fh:
             fh.write(text.encode())
     else:
-        Path(path).write_text(text)
+        Path(path).write_bytes(text.encode("utf-8"))
     return Path(path)

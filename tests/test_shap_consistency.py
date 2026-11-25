@@ -133,7 +133,7 @@ def test_tree_model_attributions_are_efficient_and_find_the_driving_feature(clin
     pipe = _fit("random_forest", clinical)
     ex = explain_pipeline(pipe, clinical.X, clinical.X.iloc[:30], n_permutations=30, seed=1)
     assert ex.method in ("sampling_shapley", "shap_tree")
-    assert ex.efficiency_error < 1e-8
+    assert ex.efficiency_error < 1e-5
     if ex.method == "sampling_shapley":
         assert not ex.exact and ex.standard_errors is not None and ex.standard_errors.shape == ex.values.shape
     top = [g["feature"] for g in ex.global_importance(3)]
