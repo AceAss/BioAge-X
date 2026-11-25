@@ -1,0 +1,9 @@
+{
+  "n_splits": 5,
+  "n_repeats": 2,
+  "n_bootstrap": 200,
+  "conformal_alpha": 0.1,
+  "permutation_runs": 20,
+  "stress": true,
+  "ablation": false
+}

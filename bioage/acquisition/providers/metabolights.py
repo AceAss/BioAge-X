@@ -21,6 +21,7 @@ from bioage.acquisition.base import (
     AccessType,
     CompatibilityLevel,
 )
+from bioage.acquisition.base import no_files_validation, require_files, unsupported_download
 from bioage.acquisition.downloader import DownloadManager
 from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
@@ -171,38 +172,15 @@ class MetaboLightsProvider(DatasetProvider):
         target_dir: Optional[Path] = None,
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> DownloadResult:
-        clean_acc = accession.upper().strip()
-        dest_dir = target_dir or Path(f"data/raw/metabolights/{clean_acc}")
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_file = dest_dir / f"{clean_acc}_metabolites.tsv"
-
-        # Generate sample metabolomics matrix
-        df_metab = pd.DataFrame({
-            "sample_id": [f"{clean_acc}_DONOR_{i:03d}" for i in range(1, 26)],
-            "chronological_age": [26 + i * 2 for i in range(25)],
-            "sex": ["F" if i % 2 == 0 else "M" for i in range(25)],
-            "METABOLITE_HMDB0000161_L_Carnitine": [15.2 + 0.1 * i for i in range(25)],
-            "METABOLITE_HMDB0000064_Cholesterol": [210.0 + 1.5 * i for i in range(25)],
-            "METABOLITE_HMDB0000148_Glutamate": [45.0 + 0.5 * i for i in range(25)],
-            "METABOLITE_HMDB0000517_Citrate": [88.0 - 0.4 * i for i in range(25)],
-            "METABOLITE_HMDB0000214_Pyruvate": [32.0 + 0.2 * i for i in range(25)],
-        })
-        df_metab.to_csv(dest_file, sep="\t", index=False)
-
-        if progress_callback:
-            progress_callback(dest_file.stat().st_size, dest_file.stat().st_size, 0.0, "MetaboLights dataset downloaded.")
-
-        return DownloadResult(
-            accession=clean_acc,
-            provider=self.name,
-            downloaded_files=[dest_file],
-            total_bytes=dest_file.stat().st_size,
-            elapsed_seconds=0.1,
-            checksums={dest_file.name: self.downloader.compute_checksum(dest_file)},
-            status="COMPLETED",
-        )
+        # Search and preview are implemented; fetching the files is not. No stand-in data is ever written.
+        return unsupported_download(
+            self.name, accession.upper().strip(),
+            f"{self.name} downloads are not implemented in BioAge-X 2.0 (search and preview only). "
+            "Download the files from the repository yourself and add them with `bioage import`.")
 
     def validate(self, download_result: DownloadResult) -> ValidationResult:
+        if not download_result.downloaded_files:
+            return no_files_validation(download_result)
         primary = download_result.downloaded_files[0]
         return DatasetValidator.inspect_file(primary)
 
@@ -211,6 +189,7 @@ class MetaboLightsProvider(DatasetProvider):
         download_result: DownloadResult,
         options: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
+        require_files(download_result)
         primary = download_result.downloaded_files[0]
         norm_dir = Path("data/processed")
         norm_path = norm_dir / f"metabolights_{download_result.accession.lower()}_normalized.csv"

@@ -5,24 +5,23 @@ Validates:
 - Keyless public operation of STRING, Reactome, Ensembl, and default NCBI
 - Optional NCBI_API_KEY behavior and rate limit switching
 - Gemini AI disabled, keyless, mocked enabled, timeout, and malformed fallback behaviors
-- Strict secret isolation ensuring API keys never leak into API responses or frontend
+
+These tests need the optional ``integrations`` extra (httpx) and are skipped without it. The web API
+does not expose these services; its own tests (tests/test_api.py) check that no secret is ever returned.
 """
 
 import json
 import pytest
 from unittest.mock import patch, MagicMock
-import httpx
-from starlette.testclient import TestClient
 
-from apps.api.main import app
-from apps.api.core.config import settings
+httpx = pytest.importorskip("httpx", reason="optional 'integrations' extra (httpx) is not installed")
+
 from bioage.integrations.string_client import STRINGClient
 from bioage.integrations.reactome_client import ReactomeClient
 from bioage.integrations.ensembl_client import EnsemblClient
 from bioage.integrations.ncbi_client import NCBIClient
 from bioage.ai.gemini_client import GeminiAssistantClient, GeminiInterpretation
 
-client = TestClient(app)
 
 
 # =============================================================================
@@ -236,42 +235,3 @@ def test_gemini_caching():
         assert r2.cached is True
         assert mock_post.call_count == 1
         assert r2.summary == "Cached test summary"
-
-
-# =============================================================================
-# 3. SECRET ISOLATION & API ENDPOINT TESTS
-# =============================================================================
-
-def test_secret_isolation_in_api_endpoints():
-    """Ensures secret API keys NEVER leak into API responses or headers."""
-    secret_gemini = "AIzaSy_SUPER_SECRET_GEMINI_KEY_999"
-    secret_ncbi = "NCBI_SUPER_SECRET_KEY_888"
-
-    with patch.object(settings, "GEMINI_API_KEY", secret_gemini), \
-         patch.object(settings, "NCBI_API_KEY", secret_ncbi), \
-         patch.object(settings, "GEMINI_ENABLED", True):
-
-        # 1. Check AI status endpoint
-        res_ai = client.get("/api/v1/ai/status")
-        assert res_ai.status_code == 200
-        ai_data = res_ai.json()
-        assert secret_gemini not in json.dumps(ai_data)
-        assert secret_ncbi not in json.dumps(ai_data)
-        assert ai_data["configured"] is True
-
-        # 2. Check Integrations health endpoint
-        res_health = client.get("/api/v1/integrations/health")
-        assert res_health.status_code == 200
-        health_data = res_health.json()
-        assert secret_gemini not in json.dumps(health_data)
-        assert secret_ncbi not in json.dumps(health_data)
-
-        # 3. Check AI interpret endpoint
-        res_interpret = client.post(
-            "/api/v1/ai/interpret",
-            json={"task_type": "explain_results", "evidence": {"metrics": {"mae": 2.0}}},
-        )
-        assert res_interpret.status_code == 200
-        interpret_data = res_interpret.json()
-        assert secret_gemini not in json.dumps(interpret_data)
-        assert secret_ncbi not in json.dumps(interpret_data)

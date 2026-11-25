@@ -1,7 +1,10 @@
-"""Explainability module for BioAge-X."""
+"""Explainability: attributions in years of predicted age, with the method always reported."""
+
 from bioage.explainability.shap_engine import (
-    BioAgeShapExplainer,
     GENE_ANNOTATIONS,
+    Explanation,
+    explain_pipeline,
+    sampling_shapley,
 )
 
-__all__ = ["BioAgeShapExplainer", "GENE_ANNOTATIONS"]
+__all__ = ["Explanation", "GENE_ANNOTATIONS", "explain_pipeline", "sampling_shapley"]

@@ -66,6 +66,8 @@ class BioAgeXGBoost(BaseBioAgeModel):
                 random_state=self.random_state,
             )
             self.backend_ = "sklearn_gradient_boosting"
+            # never report a different algorithm under the XGBoost name
+            self.name = "GradientBoosting (xgboost not installed)"
 
         self.model_.fit(X.values, y.values)
         self.training_time_sec_ = round(time.time() - start_time, 3)

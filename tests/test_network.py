@@ -5,6 +5,7 @@ from bioage.network.interaction_graph import BiologicalInteractionGraph
 
 
 def test_interaction_graph_build():
+    pytest.importorskip("httpx", reason="graph construction uses the integrations layer (httpx)")
     biomarkers = ["TP53", "CDKN2A", "SIRT1", "IL6", "ELOVL2"]
     graph = BiologicalInteractionGraph()
     graph.build_from_biomarkers(biomarkers, edge_list_path=None, include_pathways=True)

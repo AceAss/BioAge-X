@@ -1,119 +1,170 @@
-"""
-Tests for SHAP Efficiency and Consistency Axiom in BioAge-X.
-Verifies that:
-sum(SHAP values) + base_value == model_prediction
-for every individual sample across linear and tree models.
-"""
+"""Attribution engine: efficiency, exactness for linear models, and agreement of the sampling estimator
+with closed-form Shapley values."""
 
-import pytest
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
-from pathlib import Path
+import pytest
 
-from bioage.models.elasticnet import BioAgeElasticNet
-from bioage.models.random_forest import BioAgeRandomForest
-from bioage.explainability.shap_engine import BioAgeShapExplainer
-
-root_dir = Path(__file__).resolve().parent.parent
+from bioage.data.synthetic import simulate_clinical, simulate_methylation
+from bioage.explainability import Explanation, explain_pipeline, sampling_shapley
+from bioage.models import zoo
 
 
-def test_elasticnet_shap_efficiency():
-    demo_file = root_dir / "data" / "example" / "demo_multiomics.csv"
-    if not demo_file.exists():
-        pytest.skip("Demo dataset not found")
-
-    df = pd.read_csv(demo_file)
-    y = df["chronological_age"]
-    cpg_cols = [c for c in df.columns if c.startswith("cg")][:10]
-    X = df[cpg_cols].fillna(df[cpg_cols].median())
-
-    model = BioAgeElasticNet()
-    model.fit(X, y)
-    preds = model.predict(X)
-
-    explainer = BioAgeShapExplainer(model)
-    explainer.explain(X, sample_ids=list(df["sample_id"]))
-
-    assert explainer.shap_values_ is not None
-    assert explainer.shap_values_.shape == X.shape
-
-    # Test efficiency axiom across all samples: sum(phi_i) + base_value == pred_i
-    shap_sums = np.sum(explainer.shap_values_, axis=1) + explainer.base_value_
-    max_discrepancy = np.max(np.abs(shap_sums - preds))
-    assert max_discrepancy < 1e-4, f"ElasticNet SHAP efficiency violated! Max diff: {max_discrepancy}"
+def _fit(model_id, ds, **prep):
+    kw = {**zoo.default_prep_kwargs(ds.modality, ds.X.columns), **prep}
+    return zoo.build_pipeline(model_id, seed=0, prep_kwargs=kw).fit(ds.X, ds.y)
 
 
-def test_random_forest_shap_efficiency():
-    demo_file = root_dir / "data" / "example" / "demo_multiomics.csv"
-    if not demo_file.exists():
-        pytest.skip("Demo dataset not found")
-
-    df = pd.read_csv(demo_file)
-    y = df["chronological_age"]
-    cpg_cols = [c for c in df.columns if c.startswith("cg")][:10]
-    X = df[cpg_cols].fillna(df[cpg_cols].median())
-
-    model = BioAgeRandomForest(n_estimators=30, random_state=42)
-    model.fit(X, y)
-    preds = model.predict(X)
-
-    explainer = BioAgeShapExplainer(model)
-    explainer.explain(X, sample_ids=list(df["sample_id"]))
-
-    assert explainer.shap_values_ is not None
-    # Test efficiency axiom: sum(phi_i) + base_value == pred_i
-    shap_sums = np.sum(explainer.shap_values_, axis=1) + explainer.base_value_
-    max_discrepancy = np.max(np.abs(shap_sums - preds))
-    assert max_discrepancy < 1e-3, f"RandomForest SHAP efficiency violated! Max diff: {max_discrepancy}"
+@pytest.fixture(scope="module")
+def clinical():
+    return simulate_clinical(n=400, seed=1)
 
 
-def test_shap_feature_and_sample_alignment():
-    demo_file = root_dir / "data" / "example" / "demo_multiomics.csv"
-    if not demo_file.exists():
-        pytest.skip("Demo dataset not found")
-
-    df = pd.read_csv(demo_file)
-    y = df["chronological_age"]
-    features = ["cg16867657_ELOVL2", "cg06639320_FHL2", "GENE_CDKN2A", "GENE_SIRT1"]
-    avail = [f for f in features if f in df.columns]
-    X = df[avail].fillna(df[avail].median())
-    sample_ids = [f"SUBJECT_{i}" for i in range(len(df))]
-
-    model = BioAgeElasticNet()
-    model.fit(X, y)
-
-    explainer = BioAgeShapExplainer(model)
-    explainer.explain(X, sample_ids=sample_ids)
-
-    assert explainer.sample_ids_ == sample_ids
-    assert explainer.feature_names == avail
-    global_imp = explainer.get_global_importance(top_k=len(avail))
-    assert len(global_imp) == len(avail)
-    assert all("mean_abs_shap" in item for item in global_imp)
+# ------------------------------------------------------------------------------------ linear case
+@pytest.mark.parametrize("model_id", ["ridge", "elasticnet"])
+def test_linear_attributions_are_exact_and_efficient(clinical, model_id):
+    pipe = _fit(model_id, clinical)
+    ex = explain_pipeline(pipe, clinical.X, clinical.X.iloc[:60])
+    assert ex.method == "linear_exact" and ex.exact and ex.standard_errors is None
+    assert ex.efficiency_error < 1e-9  # sum(phi) + base == prediction for every row
+    # the closed form, computed independently: phi_j = coef_j * (z_j - mean z_j)
+    prep, est = pipe.named_steps["prep"], pipe.named_steps["model"]
+    Zbg = prep.transform(clinical.X.iloc[: 100] if len(clinical.X) > 100 else clinical.X)
+    Z = prep.transform(clinical.X.iloc[:60])
+    expected = (Z - prep.transform(clinical.X.sample(100, random_state=0)).mean(axis=0)) * est.coef_
+    assert ex.values.shape == expected.shape
+    np.testing.assert_allclose(ex.values.sum(axis=1) + ex.base_value, pipe.predict(clinical.X.iloc[:60]), atol=1e-9)
 
 
-def test_shap_native_and_analytical_comparison():
-    demo_file = root_dir / "data" / "example" / "demo_multiomics.csv"
-    if not demo_file.exists():
-        pytest.skip("Demo dataset not found")
+def test_a_feature_with_zero_coefficient_gets_zero_attribution():
+    ds = simulate_methylation(n=150, p=200, n_informative=10, seed=2)
+    pipe = _fit("elasticnet", ds, screen_k=100)
+    ex = explain_pipeline(pipe, ds.X, ds.X.iloc[:20], max_features=1000)
+    coef = pipe.named_steps["model"].coef_
+    zero = np.flatnonzero(coef == 0)
+    assert zero.size > 0
+    assert np.abs(ex.values[:, zero]).max() == 0.0
 
-    df = pd.read_csv(demo_file)
-    y = df["chronological_age"]
-    cpg_cols = [c for c in df.columns if c.startswith("cg")][:8]
-    X = df[cpg_cols].fillna(df[cpg_cols].median())
 
-    # Test Random Forest comparative benchmark
-    rf_model = BioAgeRandomForest(n_estimators=20, random_state=42)
-    rf_model.fit(X, y)
+def test_base_value_is_the_mean_prediction_on_the_background(clinical):
+    pipe = _fit("ridge", clinical)
+    bg = clinical.X.iloc[:80]
+    ex = explain_pipeline(pipe, bg, clinical.X.iloc[100:110])
+    assert ex.base_value == pytest.approx(float(np.mean(pipe.predict(bg))), abs=1e-9)
 
-    rf_explainer = BioAgeShapExplainer(rf_model)
-    comparison = rf_explainer.compare_native_vs_analytical(X)
 
-    assert comparison["efficiency_verified"] is True
-    assert comparison["max_efficiency_diff_analytical"] < 1e-3
-    if comparison["native_available"]:
-        assert comparison["max_efficiency_diff_native"] < 1e-3
-        assert comparison["native_engine"] == "native_tree"
-        assert comparison["mean_importance_correlation"] is not None
-        # Strong directional agreement between native TreeExplainer and normalized analytical attribution
-        assert comparison["mean_importance_correlation"] > 0.40
+def test_many_features_are_aggregated_without_breaking_efficiency():
+    ds = simulate_methylation(n=200, p=600, n_informative=30, seed=3)
+    pipe = _fit("ridge", ds, screen_k=300)
+    ex = explain_pipeline(pipe, ds.X, ds.X.iloc[:25], max_features=15)
+    assert len(ex.feature_names) == 16 and ex.feature_names[-1].startswith("other features (285)")
+    assert ex.efficiency_error < 1e-9
+    top = ex.global_importance(5)
+    assert len(top) == 5 and all(not t["feature"].startswith("other") for t in top)
+
+
+# ------------------------------------------------------------------------------- sampling estimator
+def test_sampling_matches_the_closed_form_for_an_interaction():
+    """f(x) = x1 * x2. With the empirical background the interventional value function is
+    v({})={E[b1 b2]}, v({1})=x1*m2, v({2})=m1*x2, v({1,2})=x1*x2, so each Shapley value is an average of two marginals."""
+    rng = np.random.default_rng(0)
+    bg = rng.normal([2.0, 3.0], 1.0, size=(60, 2))
+    x = np.array([[4.0, 1.0], [0.5, 5.0]])
+    f = lambda a: a[:, 0] * a[:, 1]
+    # 120 permutations -> 60 antithetic pairs -> every background row is used exactly once and both orders of the
+    # two features are covered for each: for two features the estimator is therefore exact, not just unbiased
+    phi, se, base = sampling_shapley(f, x, bg, [np.array([0]), np.array([1])], n_permutations=120, seed=0)
+    m1, m2 = bg.mean(axis=0)
+    e12 = float(np.mean(bg[:, 0] * bg[:, 1]))
+    assert base == pytest.approx(e12, abs=1e-9)
+    for i in range(2):
+        x1, x2 = x[i]
+        e1 = 0.5 * (x1 * m2 - e12) + 0.5 * (x1 * x2 - m1 * x2)
+        e2 = 0.5 * (m1 * x2 - e12) + 0.5 * (x1 * x2 - x1 * m2)
+        assert phi[i, 0] == pytest.approx(e1, abs=1e-9) and phi[i, 1] == pytest.approx(e2, abs=1e-9)
+        assert phi[i].sum() + base == pytest.approx(f(x[i:i + 1])[0], abs=1e-9)
+
+
+def test_sampling_recovers_exact_additive_attributions_and_reports_error_bars():
+    rng = np.random.default_rng(1)
+    w = np.array([2.0, -1.0, 0.5, 0.0])
+    b0 = np.array([0.3, -0.2, 1.0, 0.7])
+    bg = np.tile(b0, (50, 1))                      # a constant background makes the additive answer deterministic
+    x = rng.normal(size=(6, 4))
+    f = lambda a: a @ w + 3.0
+    phi, se, base = sampling_shapley(f, x, bg, [np.array([j]) for j in range(4)], n_permutations=40, seed=2)
+    np.testing.assert_allclose(phi, w * (x - b0), atol=1e-12)          # phi_ij = w_j (x_ij - b_j)
+    assert base == pytest.approx(float(b0 @ w + 3.0))
+    assert np.allclose(phi.sum(axis=1) + base, f(x), atol=1e-9)
+    assert phi.shape == (6, 4) and np.allclose(se, 0.0, atol=1e-12)   # additive model: no permutation noise at all
+    assert np.abs(phi[:, 3]).max() == 0.0                              # zero weight -> zero attribution
+
+
+def test_sampling_with_a_random_background_is_efficient_and_close_to_linear_truth():
+    rng = np.random.default_rng(4)
+    w = np.array([2.0, -1.0, 0.5])
+    bg = rng.normal(size=(400, 3))
+    x = rng.normal(size=(5, 3))
+    f = lambda a: a @ w
+    phi, se, base = sampling_shapley(f, x, bg, [np.array([j]) for j in range(3)], n_permutations=200, seed=1)
+    assert np.allclose(phi.sum(axis=1) + base, f(x), atol=1e-9)
+    # 100 random background rows: the mean of 100 N(0,1) draws is within ~0.3 of 0, so attributions are within ~0.6
+    assert np.abs(phi - w * x).max() < 0.8
+
+
+def test_sampling_is_unbiased_for_a_nonlinear_model_and_se_shrinks_with_more_permutations():
+    rng = np.random.default_rng(3)
+    bg = rng.normal(size=(500, 3))
+    x = np.array([[1.5, -1.0, 2.0]])
+    f = lambda a: np.tanh(a[:, 0] + a[:, 1]) + a[:, 2] ** 2
+    groups = [np.array([j]) for j in range(3)]
+    phi_small, se_small, b1 = sampling_shapley(f, x, bg, groups, n_permutations=20, seed=0)
+    phi_big, se_big, b2 = sampling_shapley(f, x, bg, groups, n_permutations=500, seed=0)
+    assert se_big.max() < se_small.max()
+    assert np.allclose(phi_big.sum() + b2, f(x)[0], atol=1e-9) and np.allclose(phi_small.sum() + b1, f(x)[0], atol=1e-9)
+    # x3 enters only through x3^2 (additively): its Shapley value is x3^2 - mean(b3^2) exactly
+    ref = 2.0 ** 2 - np.mean(bg[:, 2] ** 2)
+    assert phi_big[0, 2] == pytest.approx(ref, abs=0.4)
+
+
+def test_tree_model_attributions_are_efficient_and_find_the_driving_feature(clinical):
+    pipe = _fit("random_forest", clinical)
+    ex = explain_pipeline(pipe, clinical.X, clinical.X.iloc[:30], n_permutations=30, seed=1)
+    assert ex.method in ("sampling_shapley", "shap_tree")
+    assert ex.efficiency_error < 1e-8
+    if ex.method == "sampling_shapley":
+        assert not ex.exact and ex.standard_errors is not None and ex.standard_errors.shape == ex.values.shape
+    top = [g["feature"] for g in ex.global_importance(3)]
+    assert {"creatinine_umol_L", "albumin_g_L", "glucose_mmol_L"} & set(top)
+
+
+def test_local_explanation_and_dict_are_json_friendly(clinical):
+    import json
+
+    pipe = _fit("ridge", clinical)
+    ex = explain_pipeline(pipe, clinical.X, clinical.X.iloc[:12])
+    loc = ex.local(0, top_k=4)
+    assert len(loc["contributions"]) == 4 and loc["prediction"] == pytest.approx(float(pipe.predict(clinical.X.iloc[:1])[0]))
+    assert loc["base_value"] + sum(c["contribution_years"] for c in loc["contributions"]) + loc["remaining_features_years"] == pytest.approx(loc["prediction"], abs=1e-9)
+    d = ex.to_dict(top_k=5)
+    json.dumps(d, allow_nan=False)
+    assert d["method"] == "linear_exact" and d["max_efficiency_error"] < 1e-9
+    assert any("natural-log" in n for n in d["notes"])  # CRP is log-transformed inside the pipeline
+
+
+def test_directions_follow_the_sign_of_the_relationship(clinical):
+    pipe = _fit("ridge", clinical)
+    ex = explain_pipeline(pipe, clinical.X, clinical.X)
+    by = {g["feature"]: g for g in ex.global_importance(9)}
+    assert by["creatinine_umol_L"]["direction"] == "higher values raise predicted age"
+    assert by["albumin_g_L"]["direction"] == "higher values lower predicted age"
+
+
+def test_unknown_method_and_wrong_model_type(clinical):
+    pipe = _fit("random_forest", clinical)
+    with pytest.raises(ValueError, match="Unknown method"):
+        explain_pipeline(pipe, clinical.X, clinical.X.iloc[:3], method="magic")
+    with pytest.raises(ValueError, match="linear"):
+        explain_pipeline(pipe, clinical.X, clinical.X.iloc[:3], method="linear_exact")

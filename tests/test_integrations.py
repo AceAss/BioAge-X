@@ -11,7 +11,8 @@ import time
 import pytest
 from unittest.mock import patch, MagicMock
 from pathlib import Path
-import httpx
+
+httpx = pytest.importorskip("httpx", reason="optional 'integrations' extra (httpx) is not installed")
 
 from bioage.integrations.base import (
     KnowledgeStatus,

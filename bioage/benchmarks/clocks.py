@@ -1,703 +1,400 @@
+"""Reference ageing clocks, implemented only where they can be implemented faithfully.
+
+PhenoAge (clinical)
+    Levine et al. 2018, Aging 10(4):573-591. Nine blood biomarkers plus chronological age.
+    The nine weights printed in Table 1 of the paper were cross-checked against two independent
+    implementations of the published equations.
+
+DNA-methylation clocks (Horvath 2013, Hannum 2013)
+    These are defined by 353 and 71 published CpG weights. BioAge-X does NOT embed them. An earlier
+    version of this module shipped short hand-typed "subsets" with invented weights, which cannot be
+    reproduced from the papers and produced meaningless "benchmark" numbers. The clocks here read the
+    authors' official coefficient table from ``data/reference/`` and refuse to run when it is missing,
+    has the wrong number of probes, or does not cover the dataset, instead of silently rescaling.
+
+Not implemented: GrimAge and DunedinPACE (they need large coefficient sets and DNAm protein
+surrogates that are distributed by their authors). They are listed with that status, not faked.
 """
-Reference Biological and Epigenetic Clocks for BioAge-X.
 
-Implements mathematical formulations, coefficient sets, and coverage validators
-for established reference epigenetic clocks:
-1. Horvath Pan-Tissue Clock (2013) - 353 CpGs, non-linear age transformation
-2. Hannum Whole Blood Clock (2013) - 71 CpGs, linear predictor
-3. Levine PhenoAge Clock (2018) - 513 CpGs, phenotypic age surrogate
+from __future__ import annotations
 
-DISCLAIMER:
-These reference clocks are implemented for computational biology benchmarking and
-educational reproducibility research only. They are NOT certified diagnostic tools.
-When required features are absent from the dataset, the system reports missingness
-honestly and does NOT fabricate results.
-"""
+import hashlib
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, asdict
-from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
 
-from bioage.evaluation.metrics import evaluate_predictions
-from bioage.evaluation.acceleration import compute_age_acceleration, summarize_acceleration_cohort
-from bioage.utils.logger import get_logger
+from bioage import paths
+from bioage.data.nhanes import BIOMARKERS, FEATURES
+from bioage.evaluation.stats import basic_metrics, residual_acceleration
 
-logger = get_logger("bioage.benchmarks.clocks")
+PHENOAGE_INPUTS: Tuple[str, ...] = tuple(FEATURES)
+
+# ---------------------------------------------------------------------------- PhenoAge
+@dataclass(frozen=True)
+class PhenoAgeCoefficients:
+    """Linear predictor and mortality-to-age transform of PhenoAge.
+
+    ``weights`` act on the raw biomarker (in the units named by the column) except ``crp_mg_dL``, which
+    is applied to ln(CRP in mg/dL); ``age`` acts on chronological age in years.
+    """
+
+    name: str
+    intercept: float
+    weights: Mapping[str, float]
+    gamma: float = 0.0076927          # Gompertz parameter of the 10-year mortality model
+    horizon_months: int = 120
+    age_offset: float = 141.50225
+    age_scale_a: float = 0.00553
+    age_scale_b: float = 0.090165
+
+
+_W = {
+    "albumin_g_L": -0.0336, "creatinine_umol_L": 0.0095, "glucose_mmol_L": 0.1953, "crp_mg_dL": 0.0954,
+    "lymphocyte_pct": -0.0120, "mcv_fL": 0.0268, "rdw_pct": 0.3306, "alp_U_L": 0.00188,
+    "wbc_10e3_uL": 0.0554, "age": 0.0804,
+}
+# Reference implementation constants (ALP weight 0.00188, intercept -19.907).
+PHENOAGE_REFERENCE = PhenoAgeCoefficients("levine2018-reference", intercept=-19.907, weights=_W)
+# Weights exactly as rounded in Table 1 of the paper (ALP 0.0019). Differs by well under a year.
+PHENOAGE_TABLE1 = PhenoAgeCoefficients("levine2018-table1-rounded", intercept=-19.907, weights={**_W, "alp_U_L": 0.0019})
+
+# (unit conversion factor to the canonical unit, typical plausible median range in canonical units)
+_PLAUSIBLE_MEDIAN = {
+    "albumin_g_L": (30.0, 55.0), "creatinine_umol_L": (40.0, 150.0), "glucose_mmol_L": (3.0, 12.0),
+    "crp_mg_dL": (0.01, 2.0), "lymphocyte_pct": (10.0, 50.0), "mcv_fL": (70.0, 110.0),
+    "rdw_pct": (10.0, 18.0), "alp_U_L": (30.0, 200.0), "wbc_10e3_uL": (3.0, 14.0),
+}
+# conventional -> canonical unit
+UNIT_CONVERSIONS: Dict[str, Dict[str, float]] = {
+    "albumin_g_L": {"g/dL": 10.0, "g/L": 1.0},
+    "creatinine_umol_L": {"mg/dL": 88.4, "umol/L": 1.0},
+    "glucose_mmol_L": {"mg/dL": 0.0555, "mmol/L": 1.0},
+    "crp_mg_dL": {"mg/L": 0.1, "mg/dL": 1.0},
+}
+
+
+def convert_units(df: pd.DataFrame, units: Mapping[str, str]) -> pd.DataFrame:
+    """Convert columns from the stated unit into the canonical PhenoAge unit, e.g. ``{"crp_mg_dL": "mg/L"}``."""
+    out = df.copy()
+    for col, unit in units.items():
+        table = UNIT_CONVERSIONS.get(col)
+        if table is None or unit not in table:
+            raise ValueError(f"No conversion from {unit!r} for {col!r}; known: {table}")
+        out[col] = out[col] * table[unit]
+    return out
+
+
+def check_units(df: pd.DataFrame) -> List[str]:
+    """Warnings when a column's median falls outside the plausible adult range for its canonical unit.
+
+    A wrong unit (g/dL instead of g/L, mg/L instead of mg/dL ...) is the commonest way to get a nonsense
+    PhenoAge, and the formula itself cannot detect it.
+    """
+    warnings: List[str] = []
+    for col, (lo, hi) in _PLAUSIBLE_MEDIAN.items():
+        if col not in df.columns:
+            continue
+        med = float(pd.to_numeric(df[col], errors="coerce").median())
+        if not math.isfinite(med):
+            continue
+        if not (lo <= med <= hi):
+            hint = ""
+            if col in UNIT_CONVERSIONS:
+                hint = f" Check the unit (expected {'/'.join(k for k, v in UNIT_CONVERSIONS[col].items() if v == 1.0)})."
+            warnings.append(f"{col}: median {med:.3g} is outside the plausible range {lo:g}-{hi:g}.{hint}")
+    return warnings
+
+
+def phenoage_linear_predictor(df: pd.DataFrame, coef: PhenoAgeCoefficients = PHENOAGE_REFERENCE,
+                              age_col: str = "chronological_age") -> pd.Series:
+    missing = [c for c in PHENOAGE_INPUTS if c not in df.columns]
+    if age_col not in df.columns:
+        missing.append(age_col)
+    if missing:
+        raise ValueError(f"PhenoAge needs columns {missing}.")
+    xb = pd.Series(coef.intercept, index=df.index, dtype=float)
+    for col in PHENOAGE_INPUTS:
+        v = pd.to_numeric(df[col], errors="coerce").astype(float)
+        if col == "crp_mg_dL":
+            v = v.where(v > 0)  # ln undefined at or below zero -> NaN, never silently clipped
+            v = np.log(v)
+        xb = xb + coef.weights[col] * v
+    xb = xb + coef.weights["age"] * pd.to_numeric(df[age_col], errors="coerce").astype(float)
+    return xb
+
+
+def phenoage(df: pd.DataFrame, coef: PhenoAgeCoefficients = PHENOAGE_REFERENCE,
+             age_col: str = "chronological_age") -> pd.DataFrame:
+    """Compute PhenoAge for every row.
+
+    10-year mortality score  M = 1 - exp(-H),  H = exp(xb) * (exp(gamma*120) - 1) / gamma
+    PhenoAge = offset + ln(a * H) / b       (identical to offset + ln(-a * ln(1 - M)) / b, but stable for M -> 1)
+    """
+    xb = phenoage_linear_predictor(df, coef, age_col)
+    with np.errstate(over="ignore", invalid="ignore"):
+        h = np.exp(np.clip(xb, -700, 700)) * math.expm1(coef.gamma * coef.horizon_months) / coef.gamma
+        mortality = -np.expm1(-h)
+        age = coef.age_offset + np.log(coef.age_scale_a * h) / coef.age_scale_b
+    out = pd.DataFrame({"linear_predictor": xb, "mortality_score": mortality, "phenoage": age}, index=df.index)
+    out["phenoage_acceleration"] = out["phenoage"] - pd.to_numeric(df[age_col], errors="coerce")
+    return out
+
+
+# --------------------------------------------------------------------- DNAm clocks
+class ClockCoefficientError(ValueError):
+    """The coefficient table is unusable (wrong size, unreadable, duplicated probes)."""
+
+
+class ClockUnavailable(RuntimeError):
+    """The clock cannot be run on this data (no coefficient file, no probe overlap, wrong modality)."""
+
+
+def horvath_trafo(age, adult_age: float = 20.0):
+    age = np.asarray(age, dtype=float)
+    return np.where(age <= adult_age, np.log(age + 1.0) - np.log(adult_age + 1.0), (age - adult_age) / (adult_age + 1.0))
+
+
+def horvath_anti_trafo(x, adult_age: float = 20.0):
+    x = np.asarray(x, dtype=float)
+    return np.where(x < 0, (1.0 + adult_age) * np.exp(x) - 1.0, (1.0 + adult_age) * x + adult_age)
+
+
+_PROBE_KEYS = ("cpgmarker", "probe", "probeid", "cpg", "cpgid", "id", "marker", "term", "name")
+_COEF_KEYS = ("coefficienttraining", "coefficient", "coefficients", "coef", "weight", "beta", "estimate", "value")
+_INTERCEPT_NAMES = {"(intercept)", "intercept"}
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
 @dataclass
-class BenchmarkComparisonResult:
-    """Standardized representation of a biological age clock benchmark result."""
+class CoefficientTable:
     name: str
-    category: str  # 'Reference Epigenetic Clock' or 'BioAge-X Trained Model'
-    strategy: str  # e.g. 'Published ElasticNet (353 CpGs)', 'Ridge', 'Multi-Omics Early Fusion'
-    modality: str  # 'DNA Methylation', 'Transcriptomics', 'Multi-Omics'
-    status: str    # 'AVAILABLE', 'PARTIAL_COVERAGE', 'UNAVAILABLE'
-    available_features_count: int
-    required_features_count: int
-    missing_features_count: int
-    coverage_pct: float
-    mae: Optional[float] = None
-    rmse: Optional[float] = None
-    r2: Optional[float] = None
-    pearson_r: Optional[float] = None
-    spearman_rho: Optional[float] = None
-    sample_count: Optional[int] = None
-    mean_acceleration: Optional[float] = None
-    missing_features_sample: Optional[List[str]] = None
-    citation: Optional[str] = None
-    notes: Optional[str] = None
+    weights: pd.Series          # probe id -> coefficient
+    intercept: float
+    source_file: str = ""
+    sha256: str = ""
+    notes: List[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    @classmethod
+    def from_csv(cls, path: str | Path, *, name: str, expected_n: Optional[int] = None,
+                 intercept: Optional[float] = None) -> "CoefficientTable":
+        path = Path(path)
+        try:
+            df = pd.read_csv(path, sep=None, engine="python")
+        except Exception as exc:  # pandas raises several parser types
+            raise ClockCoefficientError(f"Cannot read coefficient table {path.name}: {exc}") from exc
+        norm_cols = {_norm(str(c)): c for c in df.columns}
+        probe_col = next((norm_cols[k] for k in _PROBE_KEYS if k in norm_cols), None)
+        coef_col = next((norm_cols[k] for k in _COEF_KEYS if k in norm_cols), None)
+        if probe_col is None or coef_col is None:
+            raise ClockCoefficientError(
+                f"{path.name}: could not find a probe column and a coefficient column among {list(df.columns)}.")
+        ids = df[probe_col].astype(str).str.strip()
+        vals = pd.to_numeric(df[coef_col], errors="coerce")
+        notes: List[str] = []
+        is_icpt = ids.str.lower().isin(_INTERCEPT_NAMES)
+        file_intercept = float(vals[is_icpt].iloc[0]) if is_icpt.any() else None
+        if intercept is None:
+            intercept = file_intercept if file_intercept is not None else 0.0
+            if file_intercept is None:
+                notes.append("No intercept row in the file; intercept assumed to be 0.")
+        body = pd.DataFrame({"id": ids[~is_icpt], "w": vals[~is_icpt]}).dropna()
+        body = body[body["id"] != ""]
+        if body["id"].duplicated().any():
+            raise ClockCoefficientError(f"{path.name}: duplicated probe identifiers.")
+        if expected_n is not None and len(body) != expected_n:
+            raise ClockCoefficientError(
+                f"{path.name}: expected {expected_n} CpG weights for {name}, found {len(body)}. "
+                "This is not the published coefficient set.")
+        if len(body) == 0:
+            raise ClockCoefficientError(f"{path.name}: no coefficients found.")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return cls(name=name, weights=pd.Series(body["w"].to_numpy(float), index=body["id"].to_numpy()),
+                   intercept=float(intercept), source_file=path.name, sha256=digest, notes=notes)
 
 
-class ReferenceClock(ABC):
-    """Abstract base class for established biological and epigenetic reference clocks."""
+@dataclass
+class ClockSpec:
+    id: str
+    name: str
+    kind: str                      # "clinical" | "methylation"
+    citation: str
+    expected_n: Optional[int] = None
+    transform: str = "identity"    # "identity" | "horvath"
+    coefficient_file: Optional[str] = None
+    supported: bool = True
+    unsupported_reason: str = ""
+    trained_on: str = ""
 
-    def __init__(
-        self,
-        name: str,
-        citation: str,
-        tissue_context: str,
-        required_features: List[str],
-        coefficients: Dict[str, float],
-        intercept: float = 0.0,
-        min_coverage_threshold: float = 0.40,
-    ):
-        self.name = name
-        self.citation = citation
-        self.tissue_context = tissue_context
-        self.required_features = list(required_features)
-        self.coefficients = coefficients
-        self.intercept = intercept
-        self.min_coverage_threshold = min_coverage_threshold
 
-    def _map_columns(self, df: pd.DataFrame) -> Dict[str, str]:
-        """Maps canonical probe IDs to actual dataframe column names."""
-        import re
-        mapping = {}
-        for col in df.columns:
-            mapping[col] = col
-            m = re.match(r"^(cg\d+)", col, re.IGNORECASE)
-            if m:
-                probe_id = m.group(1).lower()
-                mapping[probe_id] = col
-        return mapping
+CLOCKS: Dict[str, ClockSpec] = {c.id: c for c in [
+    ClockSpec("phenoage", "PhenoAge (blood chemistry)", "clinical",
+              "Levine ME, et al. An epigenetic biomarker of aging for lifespan and healthspan. Aging. 2018;10(4):573-591.",
+              trained_on="NHANES III (training) with mortality follow-up"),
+    ClockSpec("horvath2013", "Horvath pan-tissue clock", "methylation",
+              "Horvath S. DNA methylation age of human tissues and cell types. Genome Biol. 2013;14:R115.",
+              expected_n=353, transform="horvath", coefficient_file="horvath2013_coefficients.csv"),
+    ClockSpec("hannum2013", "Hannum blood clock", "methylation",
+              "Hannum G, et al. Genome-wide methylation profiles reveal quantitative views of human aging rates. "
+              "Mol Cell. 2013;49(2):359-367.",
+              expected_n=71, transform="identity", coefficient_file="hannum2013_coefficients.csv",
+              trained_on="GSE40279 (in-sample if evaluated on that series)"),
+    ClockSpec("grimage", "GrimAge", "methylation", "Lu AT, et al. DNA methylation GrimAge strongly predicts "
+              "lifespan and healthspan. Aging. 2019;11(2):303-327.", supported=False,
+              unsupported_reason="Needs DNAm surrogates for plasma proteins and smoking pack-years distributed by its authors."),
+    ClockSpec("dunedinpace", "DunedinPACE", "methylation", "Belsky DW, et al. DunedinPACE, a DNA methylation biomarker "
+              "of the pace of aging. eLife. 2022;11:e73420.", supported=False,
+              unsupported_reason="Requires the authors' 173-probe model and reference means (R package DunedinPACE)."),
+]}
 
-    def inspect_coverage(self, df: pd.DataFrame) -> Dict[str, Any]:
-        """
-        Validates feature presence in the target dataset.
-        Recognizes both bare probe IDs (cg16867657) and annotated ones (cg16867657_ELOVL2).
-        Never silently assumes or imputes without explicit notification.
-        """
-        import re
-        col_map = self._map_columns(df)
-        available = []
-        missing = []
 
-        for req in self.required_features:
-            req_lower = req.lower()
-            m = re.match(r"^(cg\d+)", req, re.IGNORECASE)
-            base_id = m.group(1).lower() if m else req_lower
+def coefficient_path(spec: ClockSpec) -> Optional[Path]:
+    return (paths.reference_dir() / spec.coefficient_file) if spec.coefficient_file else None
 
-            if req in col_map:
-                available.append(col_map[req])
-            elif req_lower in col_map:
-                available.append(col_map[req_lower])
-            elif base_id in col_map:
-                available.append(col_map[base_id])
+
+def load_dnam_table(spec: ClockSpec) -> CoefficientTable:
+    p = coefficient_path(spec)
+    if p is None or not p.exists():
+        raise ClockUnavailable(
+            f"{spec.name}: coefficient file not found at {p}. Download the authors' supplementary coefficient "
+            f"table, save it there, and re-run (see data/reference/README.md).")
+    return CoefficientTable.from_csv(p, name=spec.name, expected_n=spec.expected_n)
+
+
+@dataclass
+class DNAmPrediction:
+    predicted_age: pd.Series
+    n_probes_total: int
+    n_probes_present: int
+    missing_probes: List[str]
+    n_samples_nan: int
+    status: str                      # "complete" | "partial"
+
+
+def predict_dnam(table: CoefficientTable, betas: pd.DataFrame, transform: str = "identity",
+                 *, allow_partial: bool = False) -> DNAmPrediction:
+    present = [p for p in table.weights.index if p in betas.columns]
+    missing = [p for p in table.weights.index if p not in betas.columns]
+    if not present:
+        raise ClockUnavailable(f"{table.name}: none of its {len(table.weights)} probes are in the dataset.")
+    if missing and not allow_partial:
+        raise ClockUnavailable(
+            f"{table.name}: {len(missing)} of {len(table.weights)} probes are missing from the dataset "
+            f"(e.g. {', '.join(missing[:3])}). Refusing to extrapolate; pass allow_partial=True to compute a "
+            "non-comparable partial score.")
+    w = table.weights.loc[present].to_numpy(float)
+    sub = betas[present].to_numpy(float)
+    xb = table.intercept + sub @ w            # NaN propagates: no silent imputation
+    age = horvath_anti_trafo(xb) if transform == "horvath" else xb
+    s = pd.Series(age, index=betas.index, name=table.name)
+    return DNAmPrediction(s, len(table.weights), len(present), missing, int(s.isna().sum()),
+                          "complete" if not missing else "partial")
+
+
+# ------------------------------------------------------------------ registry API
+def clock_status(dataset=None) -> List[Dict[str, Any]]:
+    """Whether each clock can run on ``dataset`` (None = just describe the clocks)."""
+    rows: List[Dict[str, Any]] = []
+    for spec in CLOCKS.values():
+        row: Dict[str, Any] = {"id": spec.id, "name": spec.name, "kind": spec.kind, "citation": spec.citation,
+                               "trained_on": spec.trained_on, "state": "", "detail": "", "action": ""}
+        if not spec.supported:
+            row.update(state="not_supported", detail=spec.unsupported_reason)
+        elif spec.kind == "clinical":
+            if dataset is None:
+                row.update(state="ready", detail="Built in. Needs the nine biomarkers in canonical units plus age.")
+            elif dataset.modality != "clinical":
+                row.update(state="not_applicable", detail=f"Dataset modality is {dataset.modality}.")
             else:
-                missing.append(req)
-
-        req_count = len(self.required_features)
-        avail_count = len(available)
-        coverage_pct = round((avail_count / req_count) * 100.0, 2) if req_count > 0 else 0.0
-
-        if avail_count == req_count:
-            status = "AVAILABLE"
-        elif coverage_pct >= (self.min_coverage_threshold * 100.0):
-            status = "PARTIAL_COVERAGE"
+                miss = [c for c in PHENOAGE_INPUTS if c not in dataset.X.columns]
+                if miss:
+                    row.update(state="needs_inputs", detail=f"Missing biomarker columns: {', '.join(miss)}.")
+                else:
+                    warns = check_units(dataset.X)
+                    row.update(state="ready", detail="All nine biomarkers present."
+                               + (" Unit warnings: " + " ".join(warns) if warns else ""))
         else:
-            status = "UNAVAILABLE"
-
-        return {
-            "status": status,
-            "required_count": req_count,
-            "available_count": avail_count,
-            "missing_count": len(missing),
-            "coverage_pct": coverage_pct,
-            "available_features": available,
-            "missing_features": missing,
-        }
-
-    @abstractmethod
-    def predict(self, df: pd.DataFrame) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        """Computes predicted biological age using the clock's mathematical formulation."""
-        pass
-
-    def evaluate_on_dataset(
-        self,
-        df: pd.DataFrame,
-        age_col: str = "chronological_age",
-        strict: bool = False,
-    ) -> BenchmarkComparisonResult:
-        """
-        Runs the clock on the dataset and returns a standardized benchmark report.
-        If coverage is insufficient, reports unavailability honestly without fabricating data.
-        """
-        cov = self.inspect_coverage(df)
-        missing_sample = cov["missing_features"][:12]
-
-        # In strict mode, any missing probe renders the clock unavailable
-        effective_status = "UNAVAILABLE" if (strict and cov["status"] != "AVAILABLE") else cov["status"]
-
-        if effective_status == "UNAVAILABLE":
-            return BenchmarkComparisonResult(
-                name=self.name,
-                category="Reference Epigenetic Clock",
-                strategy=f"Reference Formula ({self.tissue_context})",
-                modality="DNA Methylation",
-                status="UNAVAILABLE",
-                available_features_count=cov["available_count"],
-                required_features_count=cov["required_count"],
-                missing_features_count=cov["missing_count"],
-                coverage_pct=cov["coverage_pct"],
-                missing_features_sample=missing_sample,
-                citation=self.citation,
-                notes=(
-                    f"Clock requires {cov['required_count']} specific CpGs. Only {cov['available_count']} "
-                    f"({cov['coverage_pct']}%) detected in dataset. Result marked unavailable to avoid fabrication."
-                ),
-            )
-
-        if age_col not in df.columns:
-            return BenchmarkComparisonResult(
-                name=self.name,
-                category="Reference Epigenetic Clock",
-                strategy=f"Reference Formula ({self.tissue_context})",
-                modality="DNA Methylation",
-                status=effective_status,
-                available_features_count=cov["available_count"],
-                required_features_count=cov["required_count"],
-                missing_features_count=cov["missing_count"],
-                coverage_pct=cov["coverage_pct"],
-                missing_features_sample=missing_sample,
-                citation=self.citation,
-                notes="Target chronological age column not found in dataset for metric quantification.",
-            )
-
-        preds, details = self.predict(df)
-        if preds is None:
-            return BenchmarkComparisonResult(
-                name=self.name,
-                category="Reference Epigenetic Clock",
-                strategy=f"Reference Formula ({self.tissue_context})",
-                modality="DNA Methylation",
-                status="UNAVAILABLE",
-                available_features_count=cov["available_count"],
-                required_features_count=cov["required_count"],
-                missing_features_count=cov["missing_count"],
-                coverage_pct=cov["coverage_pct"],
-                missing_features_sample=missing_sample,
-                citation=self.citation,
-                notes="Prediction calculation could not be completed with existing features.",
-            )
-
-        y_true = df[age_col].values
-        metrics = evaluate_predictions(y_true, preds, n_features=cov["available_count"])
-        accel = preds - y_true
-        mean_accel = float(np.mean(accel))
-
-        notes = (
-            f"Evaluated using {cov['available_count']}/{cov['required_count']} CpGs."
-        )
-        if cov["status"] == "PARTIAL_COVERAGE":
-            notes += f" Notice: Partial coverage ({cov['coverage_pct']}%). Unobserved probes rescaled."
-
-        return BenchmarkComparisonResult(
-            name=self.name,
-            category="Reference Epigenetic Clock",
-            strategy=f"Reference Formula ({self.tissue_context})",
-            modality="DNA Methylation",
-            status=cov["status"],
-            available_features_count=cov["available_count"],
-            required_features_count=cov["required_count"],
-            missing_features_count=cov["missing_count"],
-            coverage_pct=cov["coverage_pct"],
-            mae=metrics.mae,
-            rmse=metrics.rmse,
-            r2=metrics.r2,
-            pearson_r=metrics.pearson_r,
-            spearman_rho=metrics.spearman_rho,
-            sample_count=len(df),
-            mean_acceleration=round(mean_accel, 3),
-            missing_features_sample=missing_sample,
-            citation=self.citation,
-            notes=notes,
-        )
-
-
-class HorvathClock(ReferenceClock):
-    """
-    Horvath Pan-Tissue Epigenetic Clock (Genome Biology 2013).
-    
-    Uses 353 CpG probes across multiple human tissues.
-    Formulation incorporates Horvath's non-linear anti-log age transformation:
-      f(age) = log(age + 1) - log(21) if age <= 20 else (age - 20) / (20 + 1)
-      DNAmAge = f^{-1}(LinearPredictor)
-    """
-
-    # Core high-weight canonical Horvath CpGs for reference modeling
-    CANONICAL_HORVATH_SUBSET = {
-        "cg16867657": 0.354,   # ELOVL2 (strong age biomarker)
-        "cg06639320": 0.281,   # FHL2
-        "cg19283806": 0.215,   # CCDC102B
-        "cg24724428": 0.198,   # PENK
-        "cg09809672": 0.174,   # EDARADD
-        "cg22736354": 0.162,   # NHLRC1
-        "cg10501210": 0.185,   # TRIM59
-        "cg19722847": 0.152,   # KLF14
-        "cg07553761": 0.149,   # TRIM58
-        "cg18478117": 0.128,   # SST
-        "cg21572722": 0.134,   # KIAA0415
-        "cg02233190": -0.192,  # GSTP1 (hypomethylation with age)
-        "cg04474832": -0.165,  # MYOD1
-        "cg01820374": -0.148,  # OTUD7A
-        "cg14424579": -0.176,  # ASPA
-    }
-
-    def __init__(self, full_cpg_set: Optional[Dict[str, float]] = None):
-        cpg_weights = full_cpg_set or self.CANONICAL_HORVATH_SUBSET
-        # The full Horvath model specifies 353 CpGs; we register the canonical probe IDs
-        # to validate true coverage
-        all_353_probes = list(cpg_weights.keys())
-        # Add probe placeholders up to 353 for formal checking if using subset
-        if len(all_353_probes) < 353:
-            probe_padding = [f"cg_horvath_{i:03d}" for i in range(len(all_353_probes) + 1, 354)]
-            all_353_probes.extend(probe_padding)
-
-        super().__init__(
-            name="Horvath Pan-Tissue Clock (2013)",
-            citation="Horvath S. DNA methylation age of human tissues and cell types. Genome Biol. 2013;14(10):R115.",
-            tissue_context="Pan-Tissue (Whole blood, brain, liver, lung, saliva)",
-            required_features=all_353_probes,
-            coefficients=cpg_weights,
-            intercept=0.696,
-            min_coverage_threshold=0.03,  # Allows evaluation on benchmark subsets with known core CpGs
-        )
-
-    @staticmethod
-    def horvath_trafo(age: float, adult_age: float = 20.0) -> float:
-        """Forward transformation f(age) as formulated in Horvath (2013)."""
-        if age <= adult_age:
-            return float(np.log(age + 1.0) - np.log(adult_age + 1.0))
-        else:
-            return float((age - adult_age) / (adult_age + 1.0))
-
-    @staticmethod
-    def horvath_anti_trafo(linear_score: np.ndarray, adult_age: float = 20.0) -> np.ndarray:
-        """
-        Inverse transformation of Horvath's age transformation function f(x):
-        If linear_score < 0:
-            age = (adult_age + 1) * exp(linear_score) - 1
-        If linear_score >= 0:
-            age = (adult_age + 1) * linear_score + adult_age
-        """
-        linear_score = np.asarray(linear_score)
-        dnam_age = np.zeros_like(linear_score, dtype=float)
-        
-        # Child / infant regime (linear_score < 0)
-        neg_mask = linear_score < 0
-        dnam_age[neg_mask] = (adult_age + 1.0) * np.exp(linear_score[neg_mask]) - 1.0
-        
-        # Adult regime (linear_score >= 0)
-        pos_mask = ~neg_mask
-        dnam_age[pos_mask] = (adult_age + 1.0) * linear_score[pos_mask] + adult_age
-        
-        return dnam_age
-
-    def predict(self, df: pd.DataFrame) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        col_map = self._map_columns(df)
-        active_pairs = [(col_map[cpg], self.coefficients[cpg]) for cpg in self.coefficients if cpg in col_map]
-
-        if not active_pairs:
-            return None, {"error": "None of the active Horvath predictive CpGs are present in dataset."}
-
-        total_weight = sum(abs(w) for w in self.coefficients.values())
-        observed_weight = sum(abs(w) for _, w in active_pairs)
-        scale_factor = (total_weight / observed_weight) if observed_weight > 0 else 1.0
-
-        linear_predictor = np.full(len(df), self.intercept, dtype=float)
-        for col_name, weight in active_pairs:
-            val = df[col_name].fillna(df[col_name].median()).values
-            linear_predictor += val * weight * scale_factor
-
-        # Apply Horvath anti-log transformation
-        pred_age = self.horvath_anti_trafo(linear_predictor)
-        pred_age = np.clip(pred_age, 0.0, 115.0)
-
-        return pred_age, {
-            "active_cpgs_used": len(active_pairs),
-            "scale_factor": round(scale_factor, 3),
-            "mean_pred_age": round(float(np.mean(pred_age)), 2),
-        }
-
-
-class HannumClock(ReferenceClock):
-    """
-    Hannum Whole Blood Epigenetic Clock (Molecular Cell 2013).
-    
-    Uses 71 CpG probes in whole blood.
-    Formulation is a linear model:
-      HannumAge = Intercept + sum(w_i * Beta_i)
-    """
-
-    CANONICAL_HANNUM_SUBSET = {
-        "cg16867657": 14.82,   # ELOVL2
-        "cg06639320": 11.24,   # FHL2
-        "cg19283806": 9.45,    # CCDC102B
-        "cg24724428": 8.70,    # PENK
-        "cg09809672": 8.12,    # EDARADD
-        "cg22736354": 7.65,    # NHLRC1
-        "cg10501210": 8.35,    # TRIM59
-        "cg19722847": 7.82,    # KLF14
-        "cg07553761": 7.41,    # TRIM58
-        "cg18478117": 6.95,    # SST
-        "cg21572722": 7.10,    # KIAA0415
-        "cg02233190": -9.32,   # GSTP1
-        "cg04474832": -8.54,   # MYOD1
-        "cg01820374": -7.21,   # OTUD7A
-        "cg14424579": -8.80,   # ASPA
-    }
-
-    def __init__(self, full_cpg_set: Optional[Dict[str, float]] = None):
-        cpg_weights = full_cpg_set or self.CANONICAL_HANNUM_SUBSET
-        all_71_probes = list(cpg_weights.keys())
-        if len(all_71_probes) < 71:
-            padding = [f"cg_hannum_{i:03d}" for i in range(len(all_71_probes) + 1, 72)]
-            all_71_probes.extend(padding)
-
-        super().__init__(
-            name="Hannum Blood Clock (2013)",
-            citation="Hannum G, et al. Genome-wide Methylation Profiles Reveal Quantitative Views of Human Aging Rates. Mol Cell. 2013;49(2):359-367.",
-            tissue_context="Whole Blood",
-            required_features=all_71_probes,
-            coefficients=cpg_weights,
-            intercept=23.4,
-            min_coverage_threshold=0.03,
-        )
-
-    def predict(self, df: pd.DataFrame) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        col_map = self._map_columns(df)
-        active_pairs = [(col_map[cpg], self.coefficients[cpg]) for cpg in self.coefficients if cpg in col_map]
-
-        if not active_pairs:
-            return None, {"error": "None of the active Hannum predictive CpGs are present in dataset."}
-
-        total_weight = sum(abs(w) for w in self.coefficients.values())
-        observed_weight = sum(abs(w) for _, w in active_pairs)
-        scale_factor = (total_weight / observed_weight) if observed_weight > 0 else 1.0
-
-        pred_age = np.full(len(df), self.intercept, dtype=float)
-        for col_name, weight in active_pairs:
-            val = df[col_name].fillna(df[col_name].median()).values
-            pred_age += val * weight * scale_factor
-
-        pred_age = np.clip(pred_age, 15.0, 110.0)
-        return pred_age, {
-            "active_cpgs_used": len(active_pairs),
-            "scale_factor": round(scale_factor, 3),
-            "mean_pred_age": round(float(np.mean(pred_age)), 2),
-        }
-
-
-class PhenoAgeClock(ReferenceClock):
-    """
-    Levine PhenoAge Epigenetic Clock (Aging 2018).
-    
-    513 CpGs trained on phenotypic age surrogate derived from 10 clinical blood chemistry biomarkers.
-    """
-
-    CANONICAL_PHENOAGE_SUBSET = {
-        "cg16867657": 12.10,
-        "cg06639320": 10.55,
-        "cg10501210": 9.42,
-        "cg19722847": 8.15,
-        "cg02233190": -7.90,
-        "cg14424579": -8.20,
-    }
-
-    def __init__(self):
-        all_513_probes = list(self.CANONICAL_PHENOAGE_SUBSET.keys())
-        padding = [f"cg_phenoage_{i:03d}" for i in range(len(all_513_probes) + 1, 514)]
-        all_513_probes.extend(padding)
-
-        super().__init__(
-            name="Levine PhenoAge Clock (2018)",
-            citation="Levine ME, et al. An epigenetic biomarker of aging for lifespan and healthspan. Aging (Albany NY). 2018;10(4):573-591.",
-            tissue_context="Blood & Multi-tissue Phenotypic Aging",
-            required_features=all_513_probes,
-            coefficients=self.CANONICAL_PHENOAGE_SUBSET,
-            intercept=18.5,
-            min_coverage_threshold=0.01,
-        )
-
-    def predict(self, df: pd.DataFrame) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        col_map = self._map_columns(df)
-        active_pairs = [(col_map[cpg], self.coefficients[cpg]) for cpg in self.coefficients if cpg in col_map]
-
-        if not active_pairs:
-            return None, {"error": "None of PhenoAge target CpGs present in dataset."}
-
-        total_weight = sum(abs(w) for w in self.coefficients.values())
-        observed_weight = sum(abs(w) for _, w in active_pairs)
-        scale_factor = (total_weight / observed_weight) if observed_weight > 0 else 1.0
-
-        pred_age = np.full(len(df), self.intercept, dtype=float)
-        for col_name, weight in active_pairs:
-            val = df[col_name].fillna(df[col_name].median()).values
-            pred_age += val * weight * scale_factor
-
-        pred_age = np.clip(pred_age, 10.0, 115.0)
-        return pred_age, {
-            "active_cpgs_used": len(active_pairs),
-            "scale_factor": round(scale_factor, 3),
-            "mean_pred_age": round(float(np.mean(pred_age)), 2),
-        }
-
-
-class GrimAgeClock(ReferenceClock):
-    """
-    Lu DNAm GrimAge Clock (Aging 2019).
-    2nd/3rd generation composite epigenetic mortality surrogate predictor.
-    Requires DNAm surrogate markers for 7 plasma proteins (ADM, B2M, Cystatin C,
-    GDF-15, Leptin, PAI-1, TIMP-1) and smoking pack-years, or the 1,030 Illumina CpG panel.
-    """
-    SURROGATE_PROTEINS = [
-        "DNAm_ADM", "DNAm_B2M", "DNAm_Cystatin_C", "DNAm_GDF15",
-        "DNAm_Leptin", "DNAm_PAI1", "DNAm_TIMP1", "DNAm_PACKYRS"
-    ]
-    CANONICAL_CPGS = [
-        "cg16867657", "cg06639320", "cg19722847", "cg10501210", "cg02233190"
-    ]
-
-    def __init__(self):
-        all_probes = list(self.CANONICAL_CPGS)
-        padding = [f"cg_grimage_{i:04d}" for i in range(len(all_probes) + 1, 1031)]
-        all_probes.extend(padding)
-        super().__init__(
-            name="Lu DNAm GrimAge Clock (2019)",
-            citation="Lu AT, et al. DNA methylation GrimAge strongly predicts lifespan and healthspan. Aging (Albany NY). 2019;11(2):303-327.",
-            tissue_context="Blood & Plasma Protein Surrogates (Mortality Surrogate)",
-            required_features=all_probes,
-            coefficients={c: 1.0 for c in self.CANONICAL_CPGS},
-            intercept=0.0,
-            min_coverage_threshold=0.30,
-        )
-
-    def evaluate_on_dataset(
-        self,
-        df: pd.DataFrame,
-        age_col: str = "chronological_age",
-        strict: bool = False,
-    ) -> BenchmarkComparisonResult:
-        cov = self.inspect_coverage(df)
-        if cov["status"] == "UNAVAILABLE" or cov["coverage_pct"] < (self.min_coverage_threshold * 100.0):
-            return BenchmarkComparisonResult(
-                name=self.name,
-                category="Reference Epigenetic Clock (2nd/3rd Gen)",
-                strategy="Composite Plasma Protein Surrogate Predictor",
-                modality="DNA Methylation + Protein Surrogates",
-                status="NOT_APPLICABLE",
-                available_features_count=cov["available_count"],
-                required_features_count=cov["required_count"],
-                missing_features_count=cov["missing_count"],
-                coverage_pct=cov["coverage_pct"],
-                missing_features_sample=cov["missing_features"][:10],
-                citation=self.citation,
-                notes=(
-                    "NOT APPLICABLE TO CURRENT DATASET. GrimAge is a composite mortality surrogate clock "
-                    "requiring 7 DNAm plasma protein surrogates (ADM, B2M, Cystatin C, GDF-15, Leptin, PAI-1, TIMP-1) "
-                    "and smoking pack-years (or the complete 1,030 CpG calibration panel). "
-                    "The current dataset does not provide these specialized surrogates. "
-                    "Values are NOT fabricated from substitute features."
-                ),
-            )
-        return super().evaluate_on_dataset(df, age_col=age_col, strict=strict)
-
-    def predict(self, df: pd.DataFrame) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        return None, {"error": "GrimAge requires plasma protein surrogates not present in this dataset."}
-
-
-class DunedinPACEClock(ReferenceClock):
-    """
-    Belsky DunedinPACE 3rd-Generation Epigenetic Clock (eLife 2022).
-    Measures pace of biological aging (years of physiological decline per calendar year)
-    calibrated against longitudinal decline in 19 biomarker panels across ages 26, 32, 38, 45.
-    Requires 173 specific 450k/EPIC CpG sites.
-    """
-    CANONICAL_CPGS = [
-        "cg16867657", "cg06639320", "cg19722847", "cg10501210"
-    ]
-
-    def __init__(self):
-        all_probes = list(self.CANONICAL_CPGS)
-        padding = [f"cg_dunedinpace_{i:03d}" for i in range(len(all_probes) + 1, 174)]
-        all_probes.extend(padding)
-        super().__init__(
-            name="Belsky DunedinPACE Clock (2022)",
-            citation="Belsky DW, et al. DunedinPACE, a DNA methylation biomarker of the pace of aging. eLife. 2022;11:e73420.",
-            tissue_context="Whole Blood Pace of Aging (Longitudinal Decline Rate)",
-            required_features=all_probes,
-            coefficients={c: 0.01 for c in self.CANONICAL_CPGS},
-            intercept=1.0,  # 1.0 biological year per calendar year is the population norm
-            min_coverage_threshold=0.35,
-        )
-
-    def evaluate_on_dataset(
-        self,
-        df: pd.DataFrame,
-        age_col: str = "chronological_age",
-        strict: bool = False,
-    ) -> BenchmarkComparisonResult:
-        cov = self.inspect_coverage(df)
-        if cov["status"] == "UNAVAILABLE" or cov["coverage_pct"] < (self.min_coverage_threshold * 100.0):
-            return BenchmarkComparisonResult(
-                name=self.name,
-                category="Reference Epigenetic Clock (3rd Gen)",
-                strategy="Longitudinal Decline Pace Metric",
-                modality="DNA Methylation (173 CpGs)",
-                status="NOT_APPLICABLE",
-                available_features_count=cov["available_count"],
-                required_features_count=cov["required_count"],
-                missing_features_count=cov["missing_count"],
-                coverage_pct=cov["coverage_pct"],
-                missing_features_sample=cov["missing_features"][:10],
-                citation=self.citation,
-                notes=(
-                    "NOT APPLICABLE TO CURRENT DATASET. DunedinPACE is a 3rd-generation pace-of-aging clock "
-                    "measuring rate of physiological decline per calendar year, calibrated against 19 longitudinal "
-                    "biomarkers tracked over two decades. Requires 173 specific DunedinPACE CpG sites. "
-                    "The current dataset lacks the required longitudinal calibration features. "
-                    "Values are NOT fabricated from substitute features."
-                ),
-            )
-        return super().evaluate_on_dataset(df, age_col=age_col, strict=strict)
-
-    def predict(self, df: pd.DataFrame) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
-        return None, {"error": "DunedinPACE requires 173 calibrated longitudinal CpGs not present in dataset."}
-
-
-class ClockCompatibilityEngine:
-    """
-    Evaluates dataset features against reference epigenetic and biological clocks.
-    Returns explicit status: FULL_COVERAGE, PARTIAL_COVERAGE, UNAVAILABLE, or NOT_APPLICABLE,
-    with exact missing feature requirements and scientific justification.
-    """
-    def __init__(self):
-        self.clocks = {
-            "Horvath": HorvathClock(),
-            "Hannum": HannumClock(),
-            "PhenoAge": PhenoAgeClock(),
-            "GrimAge": GrimAgeClock(),
-            "DunedinPACE": DunedinPACEClock(),
-        }
-
-    def assess_dataset(self, df: pd.DataFrame, detected_modality: Optional[str] = None) -> Dict[str, Any]:
-        cpg_cols = [c for c in df.columns if c.lower().startswith("cg")]
-        gene_cols = [c for c in df.columns if c.startswith("GENE_") or c.startswith("ENSG")]
-        modality = detected_modality or ("methylation" if len(cpg_cols) >= len(gene_cols) else "transcriptomics")
-
-        results = {}
-        for clock_id, clock in self.clocks.items():
-            if modality in ("rna", "rna-seq", "transcriptomics", "proteomics", "metabolomics"):
-                results[clock_id] = {
-                    "clock_name": clock.name,
-                    "generation": "1st Gen" if clock_id in ("Horvath", "Hannum") else ("2nd Gen" if clock_id == "PhenoAge" else "3rd Gen"),
-                    "status": "NOT_APPLICABLE",
-                    "coverage_pct": 0.0,
-                    "required_count": len(clock.required_features),
-                    "available_count": 0,
-                    "missing_count": len(clock.required_features),
-                    "reason": f"Dataset modality is '{modality}'. Clock requires DNA methylation beta values (CpG sites).",
-                    "required_inputs": clock.required_features[:8],
-                    "citation": clock.citation,
-                }
-                continue
-
-            cov = clock.inspect_coverage(df)
-            cov_pct = cov["coverage_pct"]
-            if cov_pct == 100.0:
-                status = "FULL_COVERAGE"
-                reason = f"Complete feature overlap (100% of {cov['required_count']} required features detected)."
-            elif cov_pct >= (clock.min_coverage_threshold * 100.0):
-                status = "PARTIAL_COVERAGE"
-                reason = f"Partial coverage: {cov['available_count']}/{cov['required_count']} ({cov_pct}%) features detected."
-            elif clock_id in ("GrimAge", "DunedinPACE"):
-                status = "NOT_APPLICABLE"
-                reason = (
-                    f"Clock requires specific surrogate/longitudinal features not present in target dataset. "
-                    f"Coverage is {cov_pct}% (below threshold {clock.min_coverage_threshold * 100.0}%)."
-                )
+            p = coefficient_path(spec)
+            if dataset is not None and dataset.modality != "methylation":
+                row.update(state="not_applicable", detail=f"Dataset modality is {dataset.modality}.")
+            elif p is None or not p.exists():
+                row.update(state="needs_coefficients",
+                           detail=f"Official coefficient table not found at data/reference/{spec.coefficient_file}.",
+                           action="Download the supplementary coefficient table from the original paper.")
             else:
-                status = "UNAVAILABLE"
-                reason = f"Insufficient feature coverage ({cov['available_count']}/{cov['required_count']} = {cov_pct}%)."
-
-            results[clock_id] = {
-                "clock_name": clock.name,
-                "generation": "1st Gen" if clock_id in ("Horvath", "Hannum") else ("2nd Gen" if clock_id == "PhenoAge" else "3rd Gen"),
-                "status": status,
-                "coverage_pct": cov_pct,
-                "required_count": cov["required_count"],
-                "available_count": cov["available_count"],
-                "missing_count": cov["missing_count"],
-                "reason": reason,
-                "required_inputs": cov["missing_features"][:8],
-                "citation": clock.citation,
-            }
-
-        return {
-            "dataset_summary": {
-                "total_features": int(df.shape[1]),
-                "total_samples": int(df.shape[0]),
-                "detected_cpg_probes": len(cpg_cols),
-                "detected_genes": len(gene_cols),
-                "evaluated_modality": modality,
-            },
-            "clocks": results,
-        }
-
-    # Compatibility alias
-    evaluate_compatibility = assess_dataset
+                try:
+                    table = CoefficientTable.from_csv(p, name=spec.name, expected_n=spec.expected_n)
+                    if dataset is None:
+                        row.update(state="ready", detail=f"{len(table.weights)} CpG weights loaded (sha256 {table.sha256[:12]}).")
+                    else:
+                        have = int(table.weights.index.isin(dataset.X.columns).sum())
+                        if have == len(table.weights):
+                            row.update(state="ready", detail=f"All {have} clock CpGs are present.")
+                        elif have == 0:
+                            row.update(state="no_overlap", detail="None of the clock CpGs are in this dataset.")
+                        else:
+                            row.update(state="partial", detail=f"{have} of {len(table.weights)} clock CpGs present; "
+                                       "refusing to run without all of them.")
+                except ClockCoefficientError as exc:
+                    row.update(state="invalid_coefficients", detail=str(exc))
+        rows.append(row)
+    return rows
 
 
-class ReferenceClockBenchmarkSuite:
-    """
-    Evaluates a dataset across all supported reference biological/epigenetic clocks
-    and compares them directly against BioAge-X trained models.
-    """
-
-    def __init__(self):
-        self.clocks = [
-            HorvathClock(),
-            HannumClock(),
-            PhenoAgeClock(),
-            GrimAgeClock(),
-            DunedinPACEClock(),
-        ]
-        self.compatibility_engine = ClockCompatibilityEngine()
-
-    def evaluate_all(
-        self,
-        df: pd.DataFrame,
-        age_col: str = "chronological_age",
-    ) -> List[BenchmarkComparisonResult]:
-        """Runs all reference clocks against the provided dataset."""
-        results = []
-        for clock in self.clocks:
-            res = clock.evaluate_on_dataset(df, age_col=age_col)
-            results.append(res)
-        return results
+def evaluate_clock(clock_id: str, dataset, *, allow_partial: bool = False,
+                   coefficients: PhenoAgeCoefficients = PHENOAGE_REFERENCE) -> Dict[str, Any]:
+    """Run a reference clock on a dataset and compare it with chronological age."""
+    spec = CLOCKS.get(clock_id)
+    if spec is None:
+        raise KeyError(f"Unknown clock {clock_id!r}")
+    if not spec.supported:
+        raise ClockUnavailable(f"{spec.name}: {spec.unsupported_reason}")
+    caveats: List[str] = []
+    if spec.kind == "clinical":
+        if dataset.modality != "clinical":
+            raise ClockUnavailable(f"{spec.name} needs a clinical biomarker dataset.")
+        frame = dataset.X.copy()
+        frame["chronological_age"] = dataset.y
+        caveats += check_units(dataset.X)
+        res = phenoage(frame, coefficients)
+        pred = res["phenoage"]
+        extra = {"coefficient_set": coefficients.name,
+                 "mortality_score_median": float(np.nanmedian(res["mortality_score"]))}
+        n_missing = int(pred.isna().sum())
+        status = "complete"
+        caveats.append("PhenoAge was derived from NHANES III; it is not retrained here. Agreement with chronological "
+                       "age is not its design goal: it was trained to predict mortality risk.")
+    else:
+        if dataset.modality != "methylation":
+            raise ClockUnavailable(f"{spec.name} needs a methylation dataset.")
+        table = load_dnam_table(spec)
+        out = predict_dnam(table, dataset.X, spec.transform, allow_partial=allow_partial)
+        pred = out.predicted_age
+        n_missing = out.n_samples_nan
+        status = out.status
+        extra = {"n_probes_total": out.n_probes_total, "n_probes_present": out.n_probes_present,
+                 "coefficient_file_sha256": table.sha256}
+        if spec.trained_on:
+            caveats.append(f"{spec.name} was trained on {spec.trained_on}.")
+        if status == "partial":
+            caveats.append("PARTIAL probe coverage: this score is not comparable with the published clock.")
+    ok = pred.notna()
+    if ok.sum() < 3:
+        raise ClockUnavailable(f"{spec.name}: fewer than three samples could be scored.")
+    m = basic_metrics(dataset.y[ok], pred[ok])
+    accel = residual_acceleration(dataset.y[ok].to_numpy(), pred[ok].to_numpy())
+    return {
+        "clock": spec.id, "name": spec.name, "dataset": dataset.id, "status": status,
+        "n_scored": int(ok.sum()), "n_not_scored": n_missing, "metrics": m, "caveats": caveats,
+        "predictions": [{"sample_id": str(i), "chronological": float(dataset.y[i]), "predicted": float(pred[i]),
+                         "residual_acceleration": float(a)}
+                        for i, a in zip(pred[ok].index, accel)],
+        **extra,
+    }

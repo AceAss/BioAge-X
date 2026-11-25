@@ -1,29 +1,18 @@
-"""
-BioAge-X Benchmarks Package.
-Contains reference epigenetic and biological clocks, missing feature checkers,
-and cross-model comparison benchmarking suites.
-"""
+"""Reference ageing clocks (PhenoAge built in; DNAm clocks driven by user-supplied official coefficient tables)."""
 
 from bioage.benchmarks.clocks import (
-    ReferenceClock,
-    HorvathClock,
-    HannumClock,
-    PhenoAgeClock,
-    GrimAgeClock,
-    DunedinPACEClock,
-    ClockCompatibilityEngine,
-    ReferenceClockBenchmarkSuite,
-    BenchmarkComparisonResult,
+    CLOCKS,
+    ClockCoefficientError,
+    ClockUnavailable,
+    CoefficientTable,
+    PHENOAGE_REFERENCE,
+    PHENOAGE_TABLE1,
+    clock_status,
+    evaluate_clock,
+    phenoage,
 )
 
 __all__ = [
-    "ReferenceClock",
-    "HorvathClock",
-    "HannumClock",
-    "PhenoAgeClock",
-    "GrimAgeClock",
-    "DunedinPACEClock",
-    "ClockCompatibilityEngine",
-    "ReferenceClockBenchmarkSuite",
-    "BenchmarkComparisonResult",
+    "CLOCKS", "ClockCoefficientError", "ClockUnavailable", "CoefficientTable",
+    "PHENOAGE_REFERENCE", "PHENOAGE_TABLE1", "clock_status", "evaluate_clock", "phenoage",
 ]

@@ -58,12 +58,6 @@ from bioage.acquisition.providers import (
     MetaboLightsProvider,
     GenericURLProvider,
 )
-from bioage.benchmarks.clocks import (
-    ClockCompatibilityEngine,
-    GrimAgeClock,
-    DunedinPACEClock,
-    ReferenceClockBenchmarkSuite,
-)
 
 
 # =============================================================================
@@ -71,6 +65,7 @@ from bioage.benchmarks.clocks import (
 # =============================================================================
 
 def test_registry_registration_and_isolation():
+    pytest.importorskip("httpx", reason="knowledge providers need the optional 'integrations' extra (httpx)")
     reg = get_dataset_provider_registry()
     assert len(reg.list_providers()) >= 12
 
@@ -394,49 +389,123 @@ def test_acquisition_cache_status_tags(tmp_path):
 # 8. THIRD-GENERATION CLOCK & COMPATIBILITY ENGINE TESTS
 # =============================================================================
 
-def test_grimage_and_dunedinpace_scientific_honesty():
-    df_missing = pd.DataFrame({
-        "chronological_age": [45, 60],
-        "random_gene_1": [1.0, 2.0],
-    })
-
-    grim = GrimAgeClock()
-    pred_grim, meta_grim = grim.predict(df_missing)
-    assert pred_grim is None
-    assert "error" in meta_grim
-
-    dunedin = DunedinPACEClock()
-    pred_pace, meta_pace = dunedin.predict(df_missing)
-    assert pred_pace is None
-    assert "error" in meta_pace
 
 
-def test_clock_compatibility_engine_tiers():
-    engine = ClockCompatibilityEngine()
+# =============================================================================
+# 9. NO GENERATED DOWNLOADS
+#
+# BioAge-X 1.0 let several providers write a generated stand-in table and report it as a completed download. A provider
+# must either fetch the real files or say that it did not; these tests keep that true.
+# =============================================================================
 
-    # 1. Non-methylation dataset (e.g. transcriptomics only)
-    df_rna = pd.DataFrame({
-        "GENE_TP53": [5.0, 6.0],
-        "GENE_SIRT1": [8.0, 7.5],
-        "chronological_age": [30, 70],
-    })
-    comp_rna = engine.evaluate_compatibility(df_rna)
-    assert comp_rna["clocks"]["Horvath"]["status"] == "NOT_APPLICABLE"
-    assert comp_rna["clocks"]["GrimAge"]["status"] == "NOT_APPLICABLE"
+import ast
+import gzip
 
-    # 2. Methylation dataset with Horvath canonical CpGs
-    df_meth = pd.DataFrame({
-        "cg16867657": [0.2, 0.8],  # ELOVL2
-        "cg06639320": [0.3, 0.7],  # FHL2
-        "cg02233190": [0.1, 0.9],  # GSTP1
-        "cg19283806": [0.4, 0.6],  # CCDC102B
-        "cg24724428": [0.5, 0.5],  # PENK
-        "cg09809672": [0.2, 0.7],  # EDARADD
-        "cg22736354": [0.3, 0.8],  # NHLRC1
-        "chronological_age": [35, 65],
-    })
-    comp_meth = engine.evaluate_compatibility(df_meth)
-    assert comp_meth["clocks"]["Horvath"]["status"] in ("UNAVAILABLE", "PARTIAL_COVERAGE")
-    assert comp_meth["clocks"]["Hannum"]["status"] in ("PARTIAL_COVERAGE", "FULL_COVERAGE")
-    assert comp_meth["clocks"]["GrimAge"]["status"] in ("UNAVAILABLE", "NOT_APPLICABLE")
-    assert comp_meth["clocks"]["DunedinPACE"]["status"] in ("UNAVAILABLE", "NOT_APPLICABLE")
+from bioage.acquisition.base import DownloadResult, unsupported_download
+import bioage.acquisition.providers as providers_package
+
+SEARCH_ONLY_PROVIDERS = [
+    (SRAProvider, "SRP000001"),
+    (ENAProvider, "PRJEB0001"),
+    (ArrayExpressProvider, "E-MTAB-0001"),
+    (BioStudiesProvider, "S-BSST0001"),
+    (GDCProvider, "TCGA-BRCA"),
+    (TCGAProvider, "TCGA-BRCA"),
+    (PRIDEProvider, "PXD000001"),
+    (ProteomeXchangeProvider, "PXD000001"),
+    (MetaboLightsProvider, "MTBLS1"),
+    (NCBIProvider, "GSE40279"),
+]
+
+
+@pytest.mark.parametrize("provider_class, accession", SEARCH_ONLY_PROVIDERS, ids=lambda v: getattr(v, "__name__", str(v)))
+def test_providers_that_cannot_download_say_so_and_write_nothing(provider_class, accession, tmp_path):
+    provider = provider_class(download_manager=MagicMock())
+    target = tmp_path / "downloads"
+    result = provider.download(accession, target_dir=target)
+
+    assert isinstance(result, DownloadResult)
+    assert result.status == "FAILED"
+    assert result.downloaded_files == []
+    assert result.total_bytes == 0
+    assert result.checksums == {}
+    assert "not implemented" in (result.error_message or "")
+    assert not target.exists() or not any(target.rglob("*"))
+    provider.downloader.download_url.assert_not_called()
+
+    verdict = provider.validate(result)
+    assert verdict.is_valid is False
+    assert verdict.compatibility_level == CompatibilityLevel.UNSUPPORTED
+    assert verdict.errors and "not implemented" in verdict.errors[0]
+
+    with pytest.raises(ValueError, match="not implemented"):
+        provider.import_dataset(result)
+
+
+def test_unsupported_download_helper_is_a_failure_with_the_reason():
+    result = unsupported_download("X", "ACC1", "because")
+    assert (result.status, result.downloaded_files, result.error_message) == ("FAILED", [], "because")
+    assert result.provider == "X" and result.accession == "ACC1"
+
+
+def test_geo_download_failure_never_yields_a_stand_in_matrix(tmp_path, monkeypatch):
+    # The old provider returned a generated 20-row table when the download failed, and copied a local file named like the
+    # series if one existed. Neither may happen: put such a file where the old code looked for it.
+    monkeypatch.chdir(tmp_path)
+    bait = tmp_path / "data" / "public" / "GSE40279_Hannum_Blood_Benchmark.csv"
+    bait.parent.mkdir(parents=True)
+    bait.write_text("sample_id,chronological_age,cg00000029\nA,30,0.1\n")
+
+    manager = MagicMock()
+    manager.download_url.side_effect = ConnectionError("offline")
+    target = tmp_path / "geo"
+    result = GEOProvider(download_manager=manager).download("GSE40279", target_dir=target)
+
+    assert result.status == "FAILED"
+    assert result.downloaded_files == []
+    assert result.total_bytes == 0
+    assert "GSE40279" in result.error_message and "ConnectionError" in result.error_message
+    assert not any(p.is_file() for p in target.rglob("*"))
+    manager.download_url.assert_called_once()
+    assert GEOProvider(download_manager=manager).validate(result).is_valid is False
+    with pytest.raises(ValueError, match="GSE40279"):
+        GEOProvider(download_manager=manager).import_dataset(result)
+
+
+def test_geo_download_success_returns_the_file_that_was_fetched(tmp_path):
+    payload = b"!Series_title\t\"x\"\n\"ID_REF\"\t\"GSM1\"\n\"cg00000029\"\t0.5\n"
+
+    def fake_download(url, target_path, **kwargs):
+        assert url.startswith("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE40nnn/GSE40279/matrix/")
+        with gzip.open(target_path, "wb") as fh:
+            fh.write(payload)
+        return Path(target_path)
+
+    manager = MagicMock()
+    manager.download_url.side_effect = fake_download
+    manager.compute_checksum.return_value = "0" * 64
+    result = GEOProvider(download_manager=manager).download("gse40279", target_dir=tmp_path / "geo")
+
+    assert result.status == "COMPLETED"
+    assert result.accession == "GSE40279"
+    assert len(result.downloaded_files) == 1
+    assert result.downloaded_files[0].read_bytes() == payload
+
+
+def test_no_provider_download_method_builds_a_table():
+    # A tripwire, not a proof: it fails if a `download` method starts building or writing tables or random numbers.
+    # Real fetching goes through `self.downloader`, which is the only thing a provider's `download` should call to write files.
+    forbidden = {"DataFrame", "to_csv", "to_parquet", "to_excel", "write_text", "write_bytes", "rand", "randn", "normal", "uniform",
+                 "default_rng", "RandomState", "choice", "shuffle"}
+    root = Path(providers_package.__file__).parent
+    inspected = 0
+    for path in sorted(root.glob("*.py")):
+        tree = ast.parse(path.read_text())
+        for cls in [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
+            for fn in [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "download"]:
+                inspected += 1
+                for call in [n for n in ast.walk(fn) if isinstance(n, ast.Call)]:
+                    func = call.func
+                    called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                    assert called not in forbidden, f"{path.name}: {cls.name}.download calls {called}"
+    assert inspected >= 9

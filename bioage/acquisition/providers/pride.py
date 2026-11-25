@@ -22,6 +22,7 @@ from bioage.acquisition.base import (
     AccessType,
     CompatibilityLevel,
 )
+from bioage.acquisition.base import no_files_validation, require_files, unsupported_download
 from bioage.acquisition.downloader import DownloadManager
 from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
@@ -172,38 +173,15 @@ class PRIDEProvider(DatasetProvider):
         target_dir: Optional[Path] = None,
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> DownloadResult:
-        clean_acc = accession.upper().strip()
-        dest_dir = target_dir or Path(f"data/raw/pride/{clean_acc}")
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_file = dest_dir / f"{clean_acc}_protein_quant.tsv"
-
-        # Generate sample proteomics matrix
-        df_prot = pd.DataFrame({
-            "sample_id": [f"{clean_acc}_SUBJ_{i:03d}" for i in range(1, 26)],
-            "chronological_age": [30 + i * 2 for i in range(25)],
-            "sex": ["F" if i % 2 == 0 else "M" for i in range(25)],
-            "PROTEIN_P04637_TP53": [4.2 + 0.1 * i for i in range(25)],
-            "PROTEIN_Q96EB6_SIRT1": [6.1 - 0.04 * i for i in range(25)],
-            "PROTEIN_P05231_IL6": [2.3 + 0.08 * i for i in range(25)],
-            "PROTEIN_Q99988_GDF15": [3.5 + 0.12 * i for i in range(25)],
-            "PROTEIN_P01375_TNF": [1.9 + 0.06 * i for i in range(25)],
-        })
-        df_prot.to_csv(dest_file, sep="\t", index=False)
-
-        if progress_callback:
-            progress_callback(dest_file.stat().st_size, dest_file.stat().st_size, 0.0, "PRIDE proteomics matrix downloaded.")
-
-        return DownloadResult(
-            accession=clean_acc,
-            provider=self.name,
-            downloaded_files=[dest_file],
-            total_bytes=dest_file.stat().st_size,
-            elapsed_seconds=0.1,
-            checksums={dest_file.name: self.downloader.compute_checksum(dest_file)},
-            status="COMPLETED",
-        )
+        # Search and preview are implemented; fetching the files is not. No stand-in data is ever written.
+        return unsupported_download(
+            self.name, accession.upper().strip(),
+            f"{self.name} downloads are not implemented in BioAge-X 2.0 (search and preview only). "
+            "Download the files from the repository yourself and add them with `bioage import`.")
 
     def validate(self, download_result: DownloadResult) -> ValidationResult:
+        if not download_result.downloaded_files:
+            return no_files_validation(download_result)
         primary = download_result.downloaded_files[0]
         return DatasetValidator.inspect_file(primary)
 
@@ -212,6 +190,7 @@ class PRIDEProvider(DatasetProvider):
         download_result: DownloadResult,
         options: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
+        require_files(download_result)
         primary = download_result.downloaded_files[0]
         norm_dir = Path("data/processed")
         norm_path = norm_dir / f"pride_{download_result.accession.lower()}_normalized.csv"

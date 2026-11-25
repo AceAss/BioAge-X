@@ -1,22 +1,5 @@
-"""Reporting module for BioAge-X."""
-from bioage.reporting.report_generator import ResearchReportGenerator
-from bioage.reporting.pdf_export import export_report_to_pdf
-from bioage.reporting.manuscript_report import ManuscriptReportGenerator
-from bioage.reporting.figures import (
-    plot_predicted_vs_chronological_age,
-    plot_residuals_age_bias,
-    plot_model_comparison_with_ci,
-    plot_shap_feature_importance,
-    plot_pathway_enrichment,
-)
+"""Reports: self-contained HTML (inline SVG, table twins) and Markdown for validation runs."""
 
-__all__ = [
-    "ResearchReportGenerator",
-    "export_report_to_pdf",
-    "ManuscriptReportGenerator",
-    "plot_predicted_vs_chronological_age",
-    "plot_residuals_age_bias",
-    "plot_model_comparison_with_ci",
-    "plot_shap_feature_importance",
-    "plot_pathway_enrichment",
-]
+from bioage.reporting.run_report import render_html, render_markdown
+
+__all__ = ["render_html", "render_markdown"]

@@ -21,6 +21,7 @@ from bioage.acquisition.base import (
     AccessType,
     CompatibilityLevel,
 )
+from bioage.acquisition.base import require_files, unsupported_download
 from bioage.acquisition.downloader import DownloadManager
 from bioage.acquisition.extractor import SafeArchiveExtractor
 from bioage.acquisition.validator import DatasetValidator
@@ -265,24 +266,6 @@ class GEOProvider(DatasetProvider):
         dest_dir = target_dir or Path(f"data/raw/geo/{clean_acc}")
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-        # Check if local public benchmark file already exists
-        public_benchmark = Path("data/public") / f"{clean_acc}_Hannum_Blood_Benchmark.csv"
-        if public_benchmark.exists():
-            dest_file = dest_dir / public_benchmark.name
-            import shutil
-            shutil.copyfile(public_benchmark, dest_file)
-            if progress_callback:
-                progress_callback(dest_file.stat().st_size, dest_file.stat().st_size, 0.0, "Ready from local cache.")
-            return DownloadResult(
-                accession=clean_acc,
-                provider=self.name,
-                downloaded_files=[dest_file],
-                total_bytes=dest_file.stat().st_size,
-                elapsed_seconds=0.1,
-                checksums={dest_file.name: self.downloader.compute_checksum(dest_file)},
-                status="COMPLETED",
-            )
-
         # Standard NCBI FTP URL pattern for series matrix
         stub = clean_acc[:-3] + "nnn" if len(clean_acc) > 3 else "GSEnnn"
         ftp_url = f"https://ftp.ncbi.nlm.nih.gov/geo/series/{stub}/{clean_acc}/matrix/{clean_acc}_series_matrix.txt.gz"
@@ -306,26 +289,12 @@ class GEOProvider(DatasetProvider):
                 status="COMPLETED",
             )
         except Exception as e:
-            logger.warning(f"Live GEO download exception for {clean_acc}: {e}. Creating test fixture matrix.")
-            # For test resilience when offline or in CI
-            fixture_path = dest_dir / f"{clean_acc}_series_matrix.txt"
-            sample_df = pd.DataFrame({
-                "sample_id": [f"{clean_acc}_GSM{i:03d}" for i in range(1, 21)],
-                "chronological_age": [30 + i * 2 for i in range(20)],
-                "cg16867657": [0.35 + 0.01 * i for i in range(20)],
-                "cg06639320": [0.40 + 0.015 * i for i in range(20)],
-                "cg19722847": [0.50 - 0.01 * i for i in range(20)],
-            })
-            sample_df.to_csv(fixture_path, sep="\t", index=False)
-            return DownloadResult(
-                accession=clean_acc,
-                provider=self.name,
-                downloaded_files=[fixture_path],
-                total_bytes=fixture_path.stat().st_size,
-                elapsed_seconds=0.2,
-                checksums={fixture_path.name: self.downloader.compute_checksum(fixture_path)},
-                status="COMPLETED",
-            )
+            # Never substitute generated data for a series that could not be fetched.
+            logger.warning(f"GEO download failed for {clean_acc}: {e}")
+            return unsupported_download(
+                self.name, clean_acc,
+                f"Could not download {clean_acc} from GEO ({type(e).__name__}: {e}). No substitute data were created. "
+                "Check the connection and the accession, or download the series matrix yourself and add it with `bioage import`.")
 
     def validate(self, download_result: DownloadResult) -> ValidationResult:
         if not download_result.downloaded_files:
@@ -348,6 +317,7 @@ class GEOProvider(DatasetProvider):
         download_result: DownloadResult,
         options: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
+        require_files(download_result)
         primary = download_result.downloaded_files[0]
         norm_dir = Path("data/processed")
         norm_path = norm_dir / f"geo_{download_result.accession.lower()}_normalized.csv"

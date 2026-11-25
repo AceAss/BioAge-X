@@ -1,37 +1,20 @@
-version: "3.8"
-
 services:
-  api:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.api
-    container_name: bioage-x-api
+  bioage:
+    build: .
+    image: bioage-x:2.0.0
     ports:
-      - "8000:8000"
-    environment:
-      - DATABASE_URL=sqlite:////app/data/bioage_platform.db
-      - ENVIRONMENT=production
+      # Published on this machine only. BioAge-X has no authentication; put your own in front before exposing it.
+      - "127.0.0.1:8000:8000"
     volumes:
-      - bioage-data:/app/data
+      - bioage-data:/data
+      - bioage-runs:/runs
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 15s
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
       timeout: 5s
       retries: 3
     restart: unless-stopped
 
-  frontend:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.frontend
-    container_name: bioage-x-frontend
-    ports:
-      - "3000:3000"
-    environment:
-      - NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1
-    depends_on:
-      - api
-    restart: unless-stopped
-
 volumes:
   bioage-data:
+  bioage-runs:

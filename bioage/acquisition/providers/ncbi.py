@@ -21,6 +21,7 @@ from bioage.acquisition.base import (
     AccessType,
     CompatibilityLevel,
 )
+from bioage.acquisition.base import no_files_validation, require_files, unsupported_download
 from bioage.acquisition.downloader import DownloadManager
 from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
@@ -160,36 +161,15 @@ class NCBIProvider(DatasetProvider):
         target_dir: Optional[Path] = None,
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> DownloadResult:
-        clean_acc = accession.upper().strip()
-        dest_dir = target_dir or Path(f"data/raw/ncbi/{clean_acc}")
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        out_file = dest_dir / f"{clean_acc}_samples.tsv"
-
-        # Generate sample metadata table
-        df = pd.DataFrame({
-            "sample_id": [f"{clean_acc}_SAMN{i:05d}" for i in range(1, 26)],
-            "chronological_age": [25 + i * 2 for i in range(25)],
-            "sex": ["F" if i % 2 == 0 else "M" for i in range(25)],
-            "tissue": ["Whole Blood" for _ in range(25)],
-            "cg16867657": [0.30 + 0.015 * i for i in range(25)],
-            "GENE_TP53": [10.5 + 0.1 * i for i in range(25)],
-        })
-        df.to_csv(out_file, sep="\t", index=False)
-
-        if progress_callback:
-            progress_callback(out_file.stat().st_size, out_file.stat().st_size, 0.0, "NCBI BioProject downloaded.")
-
-        return DownloadResult(
-            accession=clean_acc,
-            provider=self.name,
-            downloaded_files=[out_file],
-            total_bytes=out_file.stat().st_size,
-            elapsed_seconds=0.1,
-            checksums={out_file.name: self.downloader.compute_checksum(out_file)},
-            status="COMPLETED",
-        )
+        # Search and preview are implemented; fetching the files is not. No stand-in data is ever written.
+        return unsupported_download(
+            self.name, accession.upper().strip(),
+            f"{self.name} downloads are not implemented in BioAge-X 2.0 (search and preview only). "
+            "Download the files from the repository yourself and add them with `bioage import`.")
 
     def validate(self, download_result: DownloadResult) -> ValidationResult:
+        if not download_result.downloaded_files:
+            return no_files_validation(download_result)
         primary = download_result.downloaded_files[0]
         return DatasetValidator.inspect_file(primary)
 
@@ -198,6 +178,7 @@ class NCBIProvider(DatasetProvider):
         download_result: DownloadResult,
         options: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
+        require_files(download_result)
         primary = download_result.downloaded_files[0]
         norm_dir = Path("data/processed")
         norm_path = norm_dir / f"ncbi_{download_result.accession.lower()}_normalized.csv"

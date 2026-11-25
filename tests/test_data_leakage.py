@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 
-from bioage.evaluation.cross_validation import DataLeakageDetector, BioAgeCrossValidator
+from bioage.data.synthetic import simulate_methylation
+from bioage.evaluation import DataLeakageDetector, ValidationConfig, run_validation
 from bioage.preprocessing.methylation import MethylationPreprocessor
 from bioage.preprocessing.feature_selection import FeatureSelector
 
@@ -79,16 +80,11 @@ def test_feature_selection_fitted_on_train_only():
 
 
 def test_leakage_free_cross_validation_runs():
-    demo_file = root_dir / "data" / "example" / "demo_multiomics.csv"
-    if not demo_file.exists():
-        pytest.skip("Demo dataset not found")
-
-    df = pd.read_csv(demo_file)
-    cv = BioAgeCrossValidator(n_splits=3, random_state=42, max_features=15)
-    cv_res = cv.evaluate_model(df, model_type="ElasticNet", age_col="chronological_age")
-
-    assert cv_res["validation_strategy"] == "3-Fold Cross-Validation (Leakage-Free)"
-    assert cv_res["leak_audit"]["is_leakage_free"]
-    assert cv_res["out_of_fold_metrics"]["mae"] < 8.0
-    assert cv_res["out_of_fold_metrics"]["r2"] > 0.80
-    assert len(cv_res["fold_summary"]["fold_test_maes"]) == 3
+    ds = simulate_methylation(n=240, p=400, n_informative=30, seed=7)
+    res = run_validation(ds, ValidationConfig(models=["elasticnet"], n_splits=3, n_repeats=1, n_bootstrap=0,
+                                              reference_clocks=False))
+    assert res.report["audit"]["ok"]
+    assert "3-fold" in res.report["protocol"]["splitting"]
+    m = res.report["models"]["elasticnet"]["metrics"]
+    assert m["mae"]["mean"] < 8.0 and m["r2"]["mean"] > 0.80
+    assert len(res.report["models"]["elasticnet"]["fold_mae"]) == 3

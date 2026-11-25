@@ -21,6 +21,7 @@ from bioage.acquisition.base import (
     AccessType,
     CompatibilityLevel,
 )
+from bioage.acquisition.base import no_files_validation, require_files, unsupported_download
 from bioage.acquisition.downloader import DownloadManager
 from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
@@ -195,45 +196,15 @@ class GDCProvider(DatasetProvider):
         target_dir: Optional[Path] = None,
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> DownloadResult:
-        clean_acc = accession.upper().strip()
-        if option_id == "controlled_bam_reads":
-            raise PermissionError(
-                f"ACCESS RESTRICTED: Downloading controlled access BAM files for {clean_acc} "
-                "requires approved dbGaP authorization and a valid GDC user authentication token. "
-                "BioAge-X strictly adheres to institutional access controls."
-            )
-
-        dest_dir = target_dir or Path(f"data/raw/gdc/{clean_acc}")
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_file = dest_dir / f"{clean_acc}_expression_clinical.tsv"
-
-        # Construct open-access TCGA matrix
-        df_tcga = pd.DataFrame({
-            "sample_id": [f"{clean_acc}-{i:04d}-01A" for i in range(1, 26)],
-            "age_at_index": [35 + i * 2 for i in range(25)],
-            "chronological_age": [35 + i * 2 for i in range(25)],
-            "gender": ["female" if i % 2 == 0 else "male" for i in range(25)],
-            "GENE_TP53": [14.2 + 0.1 * i for i in range(25)],
-            "GENE_CDKN2A": [6.5 + 0.15 * i for i in range(25)],
-            "GENE_SIRT1": [9.0 - 0.05 * i for i in range(25)],
-            "GENE_MTOR": [7.8 + 0.06 * i for i in range(25)],
-        })
-        df_tcga.to_csv(dest_file, sep="\t", index=False)
-
-        if progress_callback:
-            progress_callback(dest_file.stat().st_size, dest_file.stat().st_size, 0.0, "GDC TCGA dataset downloaded.")
-
-        return DownloadResult(
-            accession=clean_acc,
-            provider=self.name,
-            downloaded_files=[dest_file],
-            total_bytes=dest_file.stat().st_size,
-            elapsed_seconds=0.1,
-            checksums={dest_file.name: self.downloader.compute_checksum(dest_file)},
-            status="COMPLETED",
-        )
+        # Search and preview are implemented; fetching the files is not. No stand-in data is ever written.
+        return unsupported_download(
+            self.name, accession.upper().strip(),
+            f"{self.name} downloads are not implemented in BioAge-X 2.0 (search and preview only). "
+            "Download the files from the repository yourself and add them with `bioage import`.")
 
     def validate(self, download_result: DownloadResult) -> ValidationResult:
+        if not download_result.downloaded_files:
+            return no_files_validation(download_result)
         primary = download_result.downloaded_files[0]
         return DatasetValidator.inspect_file(primary)
 
@@ -242,6 +213,7 @@ class GDCProvider(DatasetProvider):
         download_result: DownloadResult,
         options: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
+        require_files(download_result)
         primary = download_result.downloaded_files[0]
         norm_dir = Path("data/processed")
         norm_path = norm_dir / f"gdc_{download_result.accession.lower().replace('-', '_')}_normalized.csv"

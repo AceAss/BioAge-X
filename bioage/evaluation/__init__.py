@@ -1,45 +1,17 @@
-"""
-BioAge-X Evaluation Package.
-Houses research-grade uncertainty estimation, robustness scoring,
-dataset shift analysis, external validation, and ablation studies.
-"""
+"""Evaluation: statistics, the validation protocol, leakage audit and external validation."""
 
-from bioage.evaluation.uncertainty import (
-    compute_bootstrap_confidence_interval,
-    analyze_cross_validation_distribution,
-    analyze_age_bias,
-    analyze_cohort_stratification,
-)
-from bioage.evaluation.robustness import (
-    calculate_biomarker_robustness_scores,
-    audit_annotation_provenance,
-    evaluate_network_perturbation_robustness,
-    format_pathway_enrichment_with_universe,
-)
-from bioage.evaluation.external_validation import (
-    analyze_dataset_shift,
-    execute_external_validation,
-)
-from bioage.evaluation.ablation import (
-    run_modality_ablation_comparison,
-    run_fusion_ablation_comparison,
-    run_feature_ablation_comparison,
-    run_gnn_ablation_comparison,
+from bioage.evaluation.external import covariate_shift, external_validation
+from bioage.evaluation.leakage import DataLeakageDetector, audit_dataset
+from bioage.evaluation.protocol import (
+    RunCancelled,
+    ValidationBlocked,
+    ValidationConfig,
+    ValidationResult,
+    make_splits,
+    run_validation,
 )
 
 __all__ = [
-    "compute_bootstrap_confidence_interval",
-    "analyze_cross_validation_distribution",
-    "analyze_age_bias",
-    "analyze_cohort_stratification",
-    "calculate_biomarker_robustness_scores",
-    "audit_annotation_provenance",
-    "evaluate_network_perturbation_robustness",
-    "format_pathway_enrichment_with_universe",
-    "analyze_dataset_shift",
-    "execute_external_validation",
-    "run_modality_ablation_comparison",
-    "run_fusion_ablation_comparison",
-    "run_feature_ablation_comparison",
-    "run_gnn_ablation_comparison",
+    "DataLeakageDetector", "RunCancelled", "ValidationBlocked", "ValidationConfig", "ValidationResult",
+    "audit_dataset", "covariate_shift", "external_validation", "make_splits", "run_validation",
 ]

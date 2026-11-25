@@ -1,0 +1,243 @@
+"""The Dataset container: features, target, sample metadata and provenance.
+
+Every dataset that enters the platform, whether downloaded, simulated or
+uploaded, is represented by the same object. Provenance is mandatory and
+travels with the data, so that a result can always be traced back to what
+the numbers actually are (a real cohort, a simulation, a user upload).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+KIND_REAL = "real"
+KIND_SYNTHETIC = "synthetic"
+KIND_UPLOAD = "upload"
+VALID_KINDS = (KIND_REAL, KIND_SYNTHETIC, KIND_UPLOAD)
+
+TARGET_COLUMN = "chronological_age"
+_FLOAT32_FEATURE_THRESHOLD = 5000  # wide matrices (methylation arrays) are stored as float32
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+@dataclass
+class Provenance:
+    """Where the numbers came from and what was done to them."""
+
+    kind: str
+    source: str
+    accession: Optional[str] = None
+    url: Optional[str] = None
+    retrieved_at: Optional[str] = None
+    license: Optional[str] = None
+    citation: Optional[str] = None
+    files: List[Dict[str, Any]] = field(default_factory=list)
+    processing: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.kind not in VALID_KINDS:
+            raise ValueError(f"Provenance.kind must be one of {VALID_KINDS}, got {self.kind!r}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "Provenance":
+        known = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        return cls(**known)
+
+
+def _canonical_features(X: pd.DataFrame) -> pd.DataFrame:
+    dtype = np.float32 if X.shape[1] > _FLOAT32_FEATURE_THRESHOLD else np.float64
+    return X.astype(dtype)
+
+
+@dataclass
+class Dataset:
+    """Samples x features matrix with a chronological-age target."""
+
+    id: str
+    name: str
+    X: pd.DataFrame
+    y: pd.Series
+    meta: pd.DataFrame
+    modality: str
+    provenance: Provenance
+    target: str = TARGET_COLUMN
+    feature_groups: Dict[str, List[str]] = field(default_factory=dict)
+    feature_units: Dict[str, str] = field(default_factory=dict)
+    description: str = ""
+    extras: Dict[str, Any] = field(default_factory=dict)
+    created_at: str = field(default_factory=utc_now)
+
+    def __post_init__(self) -> None:
+        self.X = self.X.copy()
+        self.X.index = self.X.index.astype(str)
+        self.X.columns = self.X.columns.astype(str)
+        if not self.X.index.is_unique:
+            raise ValueError("Sample identifiers must be unique.")
+        if not self.X.columns.is_unique:
+            raise ValueError("Feature names must be unique.")
+        non_numeric = [c for c in self.X.columns if not pd.api.types.is_numeric_dtype(self.X[c])]
+        if non_numeric:
+            raise ValueError(f"Feature matrix must be numeric; non-numeric columns: {non_numeric[:5]}")
+        self.X = _canonical_features(self.X)
+
+        y = pd.Series(self.y).copy()
+        positional = isinstance(y.index, pd.RangeIndex) and len(y) == len(self.X)
+        y.index = y.index.astype(str)
+        if y.index.equals(self.X.index):
+            pass
+        elif y.index.is_unique and set(y.index) == set(self.X.index):
+            y = y.reindex(self.X.index)
+        elif positional:
+            y = pd.Series(y.to_numpy(), index=self.X.index)
+        else:
+            raise ValueError("Target index does not match the feature matrix index.")
+        self.y = pd.to_numeric(y, errors="coerce").astype(float).rename(self.target)
+        if not np.isfinite(self.y.to_numpy()).all():
+            raise ValueError("Chronological age contains missing or non-finite values.")
+        if (self.y < 0).any() or (self.y > 130).any():
+            raise ValueError("Chronological age outside the plausible range [0, 130] years.")
+
+        self.meta = self.meta.copy()
+        self.meta.index = self.meta.index.astype(str)
+        if not self.meta.index.equals(self.X.index):
+            self.meta = self.meta.reindex(self.X.index)
+        self.X.index.name = self.y.index.name = self.meta.index.name = None  # one canonical, unnamed sample index
+        if not self.feature_groups:
+            self.feature_groups = {self.modality: list(self.X.columns)}
+
+    # ------------------------------------------------------------------ views
+    @property
+    def n_samples(self) -> int:
+        return int(self.X.shape[0])
+
+    @property
+    def n_features(self) -> int:
+        return int(self.X.shape[1])
+
+    def fingerprint(self) -> str:
+        """SHA-256 over feature names, sample ids, values and target (order-sensitive)."""
+        h = hashlib.sha256()
+        h.update("\x1f".join(self.X.columns).encode())
+        h.update(b"\x1e")
+        h.update("\x1f".join(self.X.index).encode())
+        h.update(b"\x1e")
+        h.update(np.ascontiguousarray(self.X.to_numpy(dtype=np.float64)).tobytes())
+        h.update(np.ascontiguousarray(self.y.to_numpy(dtype=np.float64)).tobytes())
+        return h.hexdigest()
+
+    def summary(self, bins: int = 12) -> Dict[str, Any]:
+        age = self.y.to_numpy(dtype=float)
+        counts, edges = np.histogram(age, bins=bins)
+        miss = self.X.isna()
+        out: Dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "kind": self.provenance.kind,
+            "modality": self.modality,
+            "n_samples": self.n_samples,
+            "n_features": self.n_features,
+            "age": {
+                "mean": float(np.mean(age)),
+                "sd": float(np.std(age, ddof=1)) if len(age) > 1 else 0.0,
+                "median": float(np.median(age)),
+                "min": float(np.min(age)),
+                "max": float(np.max(age)),
+                "histogram": {"edges": [float(e) for e in edges], "counts": [int(c) for c in counts]},
+            },
+            "missingness": {
+                "overall_fraction": float(miss.to_numpy().mean()) if miss.size else 0.0,
+                "features_with_missing": int((miss.sum(axis=0) > 0).sum()),
+                "max_feature_fraction": float(miss.mean(axis=0).max()) if miss.shape[1] else 0.0,
+                "samples_with_missing": int((miss.sum(axis=1) > 0).sum()),
+            },
+            "feature_groups": {k: len(v) for k, v in self.feature_groups.items()},
+            "fingerprint": self.fingerprint(),
+            "description": self.description,
+            "created_at": self.created_at,
+            "meta_columns": [str(c) for c in self.meta.columns],
+        }
+        for col in ("sex",):
+            if col in self.meta.columns:
+                vc = self.meta[col].astype("object").fillna("unknown").astype(str).value_counts()
+                out[col] = {str(k): int(v) for k, v in vc.items()}
+        return out
+
+    # ------------------------------------------------------------ persistence
+    def save(self, root: str | Path) -> Path:
+        """Write to <root>/<id>/ atomically (temp dir + rename)."""
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        final = root / self.id
+        tmp = Path(tempfile.mkdtemp(prefix=f".{self.id}.", dir=root))
+        try:
+            # X and y are stored in binary so that a reload is bit-for-bit identical (CSV float parsing is not).
+            # The target is also written into meta.csv, purely so that the table is readable on its own.
+            np.savez_compressed(tmp / "X.npz", X=self.X.to_numpy(), y=self.y.to_numpy(dtype=np.float64))
+            meta = self.meta.copy()
+            meta.insert(0, self.target, self.y.to_numpy())
+            meta.to_csv(tmp / "meta.csv", index_label="sample_id")
+            (tmp / "axes.json").write_text(json.dumps({
+                "columns": list(self.X.columns),
+                "index": list(self.X.index),
+            }))
+            (tmp / "dataset.json").write_text(json.dumps({
+                "id": self.id,
+                "name": self.name,
+                "modality": self.modality,
+                "target": self.target,
+                "description": self.description,
+                "created_at": self.created_at,
+                "provenance": self.provenance.to_dict(),
+                "feature_groups": self.feature_groups,
+                "feature_units": self.feature_units,
+                "extras": self.extras,
+                "summary": self.summary(),
+            }, indent=2))
+            if final.exists():
+                shutil.rmtree(final)
+            os.replace(tmp, final)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        return final
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Dataset":
+        path = Path(path)
+        info = json.loads((path / "dataset.json").read_text())
+        axes = json.loads((path / "axes.json").read_text())
+        with np.load(path / "X.npz") as z:
+            values = z["X"]
+            y_exact = z["y"] if "y" in z.files else None
+        X = pd.DataFrame(values, index=axes["index"], columns=axes["columns"])
+        meta = pd.read_csv(path / "meta.csv", index_col="sample_id", dtype={"sample_id": str},
+                           float_precision="round_trip")
+        meta.index = meta.index.astype(str)
+        target = info.get("target", TARGET_COLUMN)
+        y_csv = meta.pop(target)
+        y = pd.Series(y_exact, index=X.index) if y_exact is not None else y_csv
+        return cls(
+            id=info["id"], name=info["name"], X=X, y=y, meta=meta, modality=info["modality"],
+            provenance=Provenance.from_dict(info["provenance"]), target=target,
+            feature_groups=info.get("feature_groups", {}), feature_units=info.get("feature_units", {}),
+            description=info.get("description", ""), extras=info.get("extras", {}),
+            created_at=info.get("created_at", utc_now()),
+        )

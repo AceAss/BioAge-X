@@ -197,6 +197,16 @@ class DownloadResult:
         return d
 
 
+def unsupported_download(provider: str, accession: str, reason: str) -> "DownloadResult":
+    """An honest result for a provider that cannot fetch the data itself.
+
+    BioAge-X 1.0 let several providers write a generated stand-in table and report it as a completed download. That is
+    never acceptable for research data: a provider either fetches the real files or says that it did not.
+    """
+    return DownloadResult(accession=accession, provider=provider, downloaded_files=[], total_bytes=0, elapsed_seconds=0.0,
+                          status="FAILED", error_message=reason)
+
+
 @dataclass
 class ValidationResult:
     """Outcome of safety, disk-space, and checksum validation checks."""
@@ -215,6 +225,19 @@ class ValidationResult:
         d = asdict(self)
         d["compatibility_level"] = self.compatibility_level.value
         return d
+
+
+def no_files_validation(download_result: "DownloadResult") -> "ValidationResult":
+    """Validation outcome for a download that produced no files (failed, cancelled or not implemented)."""
+    reason = download_result.error_message or "No files were downloaded."
+    return ValidationResult(is_valid=False, checksum_ok=True, disk_space_ok=True, format_detected="none", omics_detected="none",
+                            sample_count=0, feature_count=0, compatibility_level=CompatibilityLevel.UNSUPPORTED, errors=[reason])
+
+
+def require_files(download_result: "DownloadResult") -> None:
+    """Raise a clear error instead of importing from a download that has no files."""
+    if download_result.status != "COMPLETED" or not download_result.downloaded_files:
+        raise ValueError(download_result.error_message or f"{download_result.provider} {download_result.accession}: no files were downloaded.")
 
 
 @dataclass

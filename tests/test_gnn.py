@@ -1,7 +1,9 @@
 """Unit tests for Graph Neural Networks (GCN, GraphSAGE, GAT)."""
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch", reason="optional 'gnn' extra (torch) is not installed")
+pytest.importorskip("httpx", reason="graph construction uses the integrations layer")
 from bioage.network.interaction_graph import BiologicalInteractionGraph
 from bioage.gnn.graph_dataset import BioAgeGraphDataset
 from bioage.gnn.models import BioAgeGCN, BioAgeGraphSAGE, BioAgeGAT

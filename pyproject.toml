@@ -1,56 +1,60 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=70", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "bioage-x"
-version = "1.0.0"
-description = "Explainable Multi-Omics Biological Age Estimation & Network Biology Platform"
+version = "2.0.0"
+description = "A reproducible workbench for validating biological-age models on real or simulated data."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [
-    { name = "BioAge-X Research Collective" }
-]
+authors = [{ name = "BioAge-X contributors" }]
+keywords = ["biological age", "epigenetic clock", "validation", "reproducibility", "bioinformatics"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
+# The validation workbench itself needs only these five.
 dependencies = [
-    "fastapi>=0.110.0",
-    "uvicorn[standard]>=0.28.0",
-    "pydantic>=2.6.0",
-    "pydantic-settings>=2.2.0",
-    "python-multipart>=0.0.9",
-    "sqlalchemy>=2.0.28",
-    "pandas>=2.2.0",
-    "numpy>=1.26.0",
-    "scipy>=1.12.0",
-    "scikit-learn>=1.4.0",
-    "xgboost>=2.0.0",
-    "torch>=2.2.0",
-    "networkx>=3.2.0",
-    "reportlab>=4.1.0",
-    "pyyaml>=6.0.1",
-    "joblib>=1.3.2",
-    "requests>=2.31.0",
-    "shap>=0.52.0",
-    "httpx>=0.27.0",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scipy>=1.12",
+    "scikit-learn>=1.4",
+    "joblib>=1.3",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.1.0",
-    "ruff>=0.3.0",
-    "mypy>=1.9.0",
-]
+# `bioage serve`: the web app (Starlette API plus a static interface; there is no Node build step).
+web = ["starlette>=0.37", "uvicorn>=0.29", "python-multipart>=0.0.9"]
+# Extra models and attribution back-ends. Neither is ever substituted silently when absent.
+boost = ["xgboost>=2.0"]
+explain = ["shap>=0.45"]
+# Layers inherited from BioAge-X 1.0 (repository connectors, knowledge-base clients, network biology, AnnData input).
+# They are not part of the validated workflow and their live-network paths have not been exercised in 2.0.
+integrations = ["httpx>=0.27", "requests>=2.31", "pyyaml>=6.0", "networkx>=3.2", "anndata>=0.10"]
+gnn = ["torch>=2.2", "networkx>=3.2"]
+dev = ["pytest>=8.1", "requests>=2.31", "ruff>=0.3"]
+all = ["bioage-x[web,boost,explain,integrations,gnn]"]
+
+[project.scripts]
+bioage = "bioage.cli:main"
+
+[project.urls]
+Repository = "https://github.com/AceAss/BioAge-X"
+
+[tool.setuptools.packages.find]
+include = ["bioage*"]
+
+[tool.setuptools.package-data]
+bioage = ["reporting/assets/*.css", "web/static/*.html", "web/static/*.css", "web/static/js/*.js", "web/static/js/views/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -58,5 +62,5 @@ python_files = ["test_*.py"]
 pythonpath = ["."]
 
 [tool.ruff]
-line-length = 120
-target-version = "py312"
+line-length = 140
+target-version = "py310"

@@ -1,7 +1,4 @@
-"""
-BioAge-X: Explainable Multi-Omics Biological Age Estimation & Network Biology Platform.
-Research & Educational Platform.
-"""
+"""BioAge-X: a reproducible workbench for biological-age estimation and validation."""
 
-__version__ = "0.1.0"
-__author__ = "BioAge-X Research Collective"
+__version__ = "2.0.0"
+__author__ = "BioAge-X contributors"

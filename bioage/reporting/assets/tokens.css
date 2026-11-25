@@ -1,0 +1,101 @@
+/* BioAge-X design tokens. One file, shared by the web app and the printable report.
+ *
+ * Colour carries meaning and nothing else:
+ *   --s1  blue    trained models and the data under study
+ *   --s2  orange  published reference formulas (nothing was trained on this data)
+ *   --base grey   the "always guess the average age" baseline
+ *   --warn-* amber  the data are simulated or uploaded (a stamp on every result)
+ *   --raise / --lower  red and blue bars: a feature pushes the predicted age up or down
+ * --s1 and --s2 pass the dataviz palette validator (lightness band, chroma floor, colour-blind separation,
+ * normal-vision separation, 3:1 contrast) against the page and sheet colours of both themes; see docs/DESIGN.md.
+ * --base is deliberately neutral, so it is below the validator's chroma floor for categorical hues. It is
+ * always direct-labelled and drawn as a different mark (a bar or a rule), never told apart by colour alone.
+ * --control is a neutral grey for the borders of form controls and for thin reference graphics that must be seen;
+ * it and --base keep at least 3:1 against the page, the sheet and the wash in both themes. --rule and --rule-2 are
+ * for dividers and axes only, where the information is repeated in text.
+ */
+:root {
+  color-scheme: light;
+  --page: #f6f7f8;
+  --sheet: #ffffff;
+  --wash: #eceff1;
+  --ink: #18222d;
+  --ink-2: #4a5662;
+  --ink-3: #5f6a75;
+  --rule: #dde2e6;
+  --rule-2: #b9c1c8;
+  --accent: #1c5cab;
+  --accent-ink: #ffffff;
+  --accent-wash: #e3edf9;
+  --s1: #2a78d6;
+  --s2: #e9652e;
+  --base: #818b94;
+  --control: #7b858e;
+  --raise: #d03b3b;
+  --lower: #2a78d6;
+  --good: #006300;
+  --bad: #a82b2b;
+  --bad-wash: #f9e6e6;
+  --warn-ink: #7a4a00;
+  --warn-line: #c27a0e;
+  --warn-wash: #fbf1dc;
+  --serif: Charter, "Bitstream Charter", "Sitka Text", Cambria, "Iowan Old Style", Georgia, serif;
+  --sans: system-ui, -apple-system, "Segoe UI", "Noto Sans", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #14191f;
+    --sheet: #1a2027;
+    --wash: #1d242b;
+    --ink: #e6eaee;
+    --ink-2: #b4bdc6;
+    --ink-3: #8f9aa5;
+    --rule: #2a323a;
+    --rule-2: #3c4650;
+    --accent: #6da7ec;
+    --accent-ink: #0d1620;
+    --accent-wash: #1b2b40;
+    --s1: #3987e5;
+    --s2: #d95926;
+    --base: #7a858f;
+    --control: #657280;
+    --raise: #e66767;
+    --lower: #3987e5;
+    --good: #4cc24c;
+    --bad: #f08a8a;
+    --bad-wash: #2e1c1c;
+    --warn-ink: #f0c26e;
+    --warn-line: #b9822a;
+    --warn-wash: #2a2111;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #14191f;
+  --sheet: #1a2027;
+  --wash: #1d242b;
+  --ink: #e6eaee;
+  --ink-2: #b4bdc6;
+  --ink-3: #8f9aa5;
+  --rule: #2a323a;
+  --rule-2: #3c4650;
+  --accent: #6da7ec;
+  --accent-ink: #0d1620;
+  --accent-wash: #1b2b40;
+  --s1: #3987e5;
+  --s2: #d95926;
+  --base: #7a858f;
+  --control: #657280;
+  --raise: #e66767;
+  --lower: #3987e5;
+  --good: #4cc24c;
+  --bad: #f08a8a;
+  --bad-wash: #2e1c1c;
+  --warn-ink: #f0c26e;
+  --warn-line: #b9822a;
+  --warn-wash: #2a2111;
+}
