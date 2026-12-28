@@ -44,7 +44,7 @@ you pass `--allow-remote`, and if you do, put your own authentication in front o
 
 | Method and path | Body or parameters | Returns |
 | --- | --- | --- |
-| `GET /api/datasets` | | local datasets with summary, provenance, fingerprint, missingness and feature groups |
+| `GET /api/datasets` | | local datasets with summary, provenance, fingerprint, missingness and feature groups; a methylation series built with clock tables also reports `n_reference_features`, the CpGs that only the clocks read |
 | `GET /api/datasets/{id}` | | the summary, the first 300 feature names, the total number of features, and units |
 | `POST /api/datasets/build` | `{source_id, refresh?}` | **202** and a job `{job_id, state, message, fraction, error, dataset_id}`. A second request for a source that is already building returns the same job |
 | `GET /api/jobs/{job_id}` | | the same job record; `state` is `queued`, `running`, `completed` or `failed` |
@@ -80,7 +80,13 @@ in [DATA.md](DATA.md).
 * `kind` is `validation` (default) or `external`. An external run also needs `test_dataset_id` and may name one `model`; it fits on
   `dataset_id` and scores on the other dataset.
 * `config` is the validation configuration; unknown keys and out-of-range values are rejected with the key named. `GET /api/models`
-  lists the defaults and [METHODS.md](METHODS.md) explains each field.
+  lists the defaults and [METHODS.md](METHODS.md) explains each field. Two fields are worth knowing: `group_column` (a metadata column
+  whose values are never split between train and test) and `permutation_workers` (1 to 64; the processes for the permutation test,
+  default up to 8; it changes how long the run takes, not its result).
+* The `summary.data_kind` of a run is `real`, `synthetic`, `upload` or `mixed`. An external run whose two cohorts are not of the same
+  kind is `mixed`. The report of an external run carries a list of plain-language `warnings`, among them: test ages outside the
+  training range, a cohort-shift AUC of 0.70 or more, a marker whose cohort means differ by 0.5 standard deviations or more
+  (named, with its sign), and, for NHANES cycles on different sides of the documented laboratory change, a note saying so.
 * `label` is optional text of at most 120 characters.
 
 A run is `queued`, `running`, `completed`, `failed` or `cancelled`. A failed run carries `error_kind`: `audit` (the data audit blocked

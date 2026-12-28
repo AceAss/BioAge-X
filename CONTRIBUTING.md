@@ -13,7 +13,8 @@ python -m pytest tests -q          # offline; tests for optional extras skip whe
 ```
 
 The optional extras are `boost` (XGBoost), `explain` (SHAP), `integrations` and `gnn` (layers inherited from version 1.0).
-CI runs the suite on Python 3.10 to 3.13 and checks that the built wheel contains the web interface.
+CI runs the suite on Python 3.10 to 3.13 on Linux and on Python 3.12 on Windows and macOS, runs `ruff check .`, and checks that
+the built wheel contains the web interface.
 
 The browser smoke test is separate because it needs Chromium:
 
@@ -41,7 +42,9 @@ These are not style preferences. A change that breaks one will be asked to chang
 
 ## Code
 
-* Python 3.10 or newer, type hints on public functions, line length 140 (`[tool.ruff]` in `pyproject.toml`; CI does not enforce it).
+* Python 3.10 or newer, type hints on public functions, line length 140 (a convention). Run `ruff check .` before you push: CI runs it
+  with ruff's default rules (unused imports and variables, undefined names, bare `except`, and similar), written out in
+  `pyproject.toml`. Write files with an explicit encoding and line ending when a test depends on them; the suite runs on Windows.
 * Tests must run offline. Network code is tested against a local server, never the real one.
 * Keep the interface free of a build step: static ES modules under `bioage/web/static/js/`. Build elements with `h()` from `dom.js`,
   which inserts strings as text; never assign HTML. `tests/test_api.py` checks that every import and API path the interface uses

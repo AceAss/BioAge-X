@@ -42,11 +42,11 @@ and `*_at` field inside the files is UTC.
 | --- | --- |
 | `schema`, `kind`, `run` | report format version, `validation` or `external`, run id, label and time |
 | `protocol` | the configuration plus plain-language statements of splitting, preprocessing, tuning, baseline and the uncertainty caveat |
-| `dataset` | name, modality, size, age summary, missingness, feature groups, **fingerprint**, **provenance** and units |
+| `dataset` | name, modality, size, age summary, missingness, feature groups, the number of reference-only features (clock CpGs that only the clocks read), **fingerprint**, **provenance** and units |
 | `audit` | the pre-flight findings, each with a severity |
 | `models`, `ranking`, `best_model` | per-model metrics with intervals, calibration, residual acceleration, conformal coverage; the order by MAE; the winner |
 | `comparisons` | the best model against each other model and the baseline: corrected resampled t-test, paired out-of-fold error difference with an interval, Wilcoxon test |
-| `reference_clocks` | PhenoAge scores, and Horvath or Hannum scores when official coefficient files are present; otherwise why they are absent |
+| `reference_clocks` | PhenoAge scores, and Horvath or Hannum scores when official coefficient files are present; otherwise why they are absent. Each scored formula has `rankable` and, when it is false, `not_ranked_because` (it takes age as an input, it was fitted on this series, or its probe coverage is partial) |
 | `permutation`, `stress`, `ablation` | the optional checks, or a statement that they were not run and why |
 | `importance` | per-feature importance with its method and selection frequency |
 | `environment`, `timing_seconds` | versions of Python, numpy, pandas, scipy, scikit-learn and BioAge-X, the platform and the CPU count; stage timings |
@@ -69,13 +69,18 @@ permutation run does not change the partitions:
 | Label permutation: the shuffles, then the partition of shuffle `b` | `seed + 7`, then `seed + 500 + b` |
 | Ablation bootstraps, item `i` | `seed + i` |
 
+All shuffled age vectors are drawn before any worker process starts, so the number of workers (`permutation_workers`, `--workers`)
+does not change which shuffle is used where.
+
 The exact offsets are in `bioage/evaluation/protocol.py`. The simulators have a separate seed, recorded in the dataset's provenance
 (`processing`), because the data seed and the validation seed answer different questions.
 
 ## Dataset identity
 
 `dataset.fingerprint` is a SHA-256 over the feature names, the sample ids, every value as 64-bit floats, and the ages, in order. Two
-datasets with the same fingerprint are the same table. A change to one value, one id, or the order of columns changes it.
+datasets with the same fingerprint are the same table. A change to one value, one id, or the order of columns changes it. The
+reference-only block of a methylation series (clock CpGs that no model reads) is not part of it: the fingerprint is that of the model
+matrix, which is the same with or without the clock tables.
 
 For downloads, `dataset.provenance.files` also lists each raw file with its URL, size, SHA-256 and download time, so a later download
 can be compared with what was analysed. For uploads, the provenance records the file name, the number of rows and columns read, the
@@ -107,8 +112,14 @@ override the file.
 
 ## Limits
 
+* Keep `BIOAGE_DATA_DIR` and `BIOAGE_RUNS_DIR` out of folders that a cloud-storage client synchronises (OneDrive, Dropbox, iCloud).
+  A GEO download is over a gigabyte and a run writes many files. This is a precaution; the Windows run described in
+  [VALIDATION.md](VALIDATION.md) worked in a synchronised folder, and no slowdown was traced to it.
 * Results are deterministic for one set of library versions. Floating-point differences between versions or architectures can move
   numbers in the last digits, and in rare cases change a tie in model ranking.
+* `permutation_workers` does not change results: the permutation test gave identical numbers for one and for several workers in the
+  tests (with the default `n_jobs`), and the 2.0 stored outputs of the quickstart notebook are reproduced digit for digit. Inside a
+  worker each model uses `n_jobs=1`, so the caveat in the next item applies if you also set `n_jobs` above 1 yourself.
 * `n_jobs` is part of the configuration for a reason: changing it changes the order of floating-point sums. For the ridge, elastic
   net, random forest and gradient boosting models, predictions from `n_jobs` 1 and 2 differed by up to 4e-14 years in a check, never
   by more. Keep it the same when you want byte-identical files.

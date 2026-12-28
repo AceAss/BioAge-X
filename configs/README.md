@@ -11,7 +11,9 @@ Every key is optional; the defaults are in `bioage/evaluation/protocol.py` (`Val
 
 Other keys: `models` (list of model ids, see `bioage models`), `seed`, `conformal_alpha` (0.10 gives 90% prediction intervals),
 `group_column` (a metadata column such as a subject id; samples sharing a value never straddle train and test),
-`reference_clocks` (score published clocks as references where their inputs are available).
+`reference_clocks` (score published clocks as references where their inputs are available), `permutation_workers` (1 to 64
+processes for the permutation test; the default is the number of CPUs, at most 8; it changes how long the run takes, not its result,
+and `bioage run --workers N` sets it).
 
 With 20 permutation runs the smallest possible p-value is 1/21 = 0.048, so 20 runs can show that a model beats chance but not by how much;
 use at least 100 for a number you intend to report.

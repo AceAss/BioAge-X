@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use BioAge-X in your work, please cite it as below, and say whether your data were real, simulated or uploaded."
 title: "BioAge-X: a workbench for validating biological-age models"
-version: 2.0.0
+version: 2.1.1
 authors:
   - name: "BioAge-X contributors"
 abstract: >-

@@ -19,7 +19,10 @@ def _err(msg: str) -> int:
 
 def _table(rows: List[List[str]], headers: List[str]) -> str:
     w = [max(len(str(x)) for x in col) for col in zip(headers, *rows)] if rows else [len(h) for h in headers]
-    line = lambda r: "  ".join(str(c).ljust(w[i]) for i, c in enumerate(r)).rstrip()
+
+    def line(r) -> str:
+        return "  ".join(str(c).ljust(w[i]) for i, c in enumerate(r)).rstrip()
+
     return "\n".join([line(headers), line(["-" * x for x in w])] + [line(r) for r in rows])
 
 
@@ -105,6 +108,7 @@ def cmd_run(a) -> int:
     cfg = json.loads(Path(a.config).read_text()) if a.config else {}
     cfg.update({k: v for k, v in {"models": a.models.split(",") if a.models else None, "n_repeats": a.repeats, "n_splits": a.folds,
                                    "seed": a.seed, "permutation_runs": a.permutations, "n_bootstrap": a.bootstrap,
+                                   "permutation_workers": a.workers, "group_column": a.group_column,
                                    "stress": True if a.stress else None, "ablation": True if a.ablation else None}.items() if v is not None})
     try:
         rid = runs.create_run(a.dataset, cfg, label=a.label)
@@ -236,31 +240,71 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"BioAge-X {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("datasets", help="list available and local datasets").set_defaults(fn=cmd_datasets)
+
     f = sub.add_parser("fetch", help="download (real cohorts) or generate (simulated) a catalogued dataset")
-    f.add_argument("source"); f.add_argument("--refresh", action="store_true"); f.set_defaults(fn=cmd_fetch)
+    f.add_argument("source")
+    f.add_argument("--refresh", action="store_true")
+    f.set_defaults(fn=cmd_fetch)
+
     i = sub.add_parser("import", help="import your own CSV (one row per sample)")
-    i.add_argument("csv"); i.add_argument("--name", required=True); i.add_argument("--age-column", default="age")
-    i.add_argument("--id-column"); i.add_argument("--sex-column"); i.add_argument("--group-column")
-    i.add_argument("--modality", choices=["clinical", "methylation"]); i.add_argument("--id"); i.set_defaults(fn=cmd_import)
+    i.add_argument("csv")
+    i.add_argument("--name", required=True)
+    i.add_argument("--age-column", default="age")
+    i.add_argument("--id-column")
+    i.add_argument("--sex-column")
+    i.add_argument("--group-column")
+    i.add_argument("--modality", choices=["clinical", "methylation"])
+    i.add_argument("--id")
+    i.set_defaults(fn=cmd_import)
+
     r = sub.add_parser("run", help="validate models on a dataset")
-    r.add_argument("dataset"); r.add_argument("--models", help="comma-separated model ids"); r.add_argument("--repeats", type=int)
-    r.add_argument("--folds", type=int); r.add_argument("--seed", type=int); r.add_argument("--permutations", type=int)
-    r.add_argument("--bootstrap", type=int); r.add_argument("--stress", action="store_true"); r.add_argument("--ablation", action="store_true")
-    r.add_argument("--config", help="JSON file with a validation configuration"); r.add_argument("--label"); r.set_defaults(fn=cmd_run)
+    r.add_argument("dataset")
+    r.add_argument("--models", help="comma-separated model ids")
+    r.add_argument("--repeats", type=int)
+    r.add_argument("--folds", type=int)
+    r.add_argument("--seed", type=int)
+    r.add_argument("--permutations", type=int)
+    r.add_argument("--bootstrap", type=int)
+    r.add_argument("--stress", action="store_true")
+    r.add_argument("--ablation", action="store_true")
+    r.add_argument("--workers", type=int, help="processes for the permutation test (default: up to 8; the result does not depend on it)")
+    r.add_argument("--group-column", help="metadata column whose values must never be split across folds (a batch, plate or person)")
+    r.add_argument("--config", help="JSON file with a validation configuration")
+    r.add_argument("--label")
+    r.set_defaults(fn=cmd_run)
+
     e = sub.add_parser("external", help="fit on one dataset, test on another")
-    e.add_argument("train"); e.add_argument("test"); e.add_argument("--model", default="ridge"); e.add_argument("--seed", type=int, default=0)
-    e.add_argument("--bootstrap", type=int, default=500); e.add_argument("--label"); e.set_defaults(fn=cmd_external)
+    e.add_argument("train")
+    e.add_argument("test")
+    e.add_argument("--model", default="ridge")
+    e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--bootstrap", type=int, default=500)
+    e.add_argument("--label")
+    e.set_defaults(fn=cmd_external)
+
     sub.add_parser("runs", help="list runs").set_defaults(fn=cmd_runs)
-    s = sub.add_parser("show", help="print a run's results as Markdown"); s.add_argument("run"); s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("show", help="print a run's results as Markdown")
+    s.add_argument("run")
+    s.set_defaults(fn=cmd_show)
+
     pr = sub.add_parser("predict", help="apply a run's final model to a CSV (only use runs you created yourself)")
-    pr.add_argument("run"); pr.add_argument("csv"); pr.add_argument("--age-column", default="age"); pr.add_argument("-o", "--output"); pr.set_defaults(fn=cmd_predict)
+    pr.add_argument("run")
+    pr.add_argument("csv")
+    pr.add_argument("--age-column", default="age")
+    pr.add_argument("-o", "--output")
+    pr.set_defaults(fn=cmd_predict)
+
     sub.add_parser("models", help="list models").set_defaults(fn=cmd_models)
     sub.add_parser("clocks", help="status of the reference clocks").set_defaults(fn=cmd_clocks)
     sub.add_parser("doctor", help="check the environment").set_defaults(fn=cmd_doctor)
     sub.add_parser("demo", help="validate the simulated cohorts end to end").set_defaults(fn=cmd_demo)
+
     sv = sub.add_parser("serve", help="start the web app")
-    sv.add_argument("--host", default="127.0.0.1"); sv.add_argument("--port", type=int, default=8000)
-    sv.add_argument("--allow-remote", action="store_true"); sv.set_defaults(fn=cmd_serve)
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8000)
+    sv.add_argument("--allow-remote", action="store_true")
+    sv.set_defaults(fn=cmd_serve)
     return p
 
 

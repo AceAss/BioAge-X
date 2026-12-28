@@ -8,7 +8,7 @@ Maintains rigorous biological feature provenance across filtering and selection 
 - Recursive Feature Elimination (RFE) option
 """
 
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Any
 import numpy as np
 import pandas as pd
 from sklearn.feature_selection import mutual_info_regression
@@ -43,7 +43,6 @@ class FeatureSelector:
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "FeatureSelector":
         """Identifies optimal aging biomarker features using statistical ranking."""
         raw_feature_count = X.shape[1]
-        feature_names = list(X.columns)
         logger.info(f"Starting feature selection from {raw_feature_count} features (target method: {self.method})")
 
         # Stage 1: Variance Filtering

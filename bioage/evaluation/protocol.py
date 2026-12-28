@@ -69,6 +69,7 @@ class ValidationConfig:
     ablation: bool = False
     group_column: Optional[str] = None
     n_jobs: Optional[int] = None
+    permutation_workers: Optional[int] = None   # processes for the permutation null; None = up to 8, 1 = this process only
     prep_overrides: Dict[str, Any] = field(default_factory=dict)
     reference_clocks: bool = True
 
@@ -83,6 +84,8 @@ class ValidationConfig:
             raise ValueError("conformal_alpha must be in (0, 1).")
         if not 0 <= self.permutation_runs <= 2000:
             raise ValueError("permutation_runs must be between 0 and 2000.")
+        if self.permutation_workers is not None and not 1 <= int(self.permutation_workers) <= 64:
+            raise ValueError("permutation_workers must be between 1 and 64.")
         allowed_prep = {"screen_k", "max_missing", "log_columns", "impute"}
         bad = set(self.prep_overrides) - allowed_prep
         if bad:
@@ -286,6 +289,30 @@ def _cv_once(proto, X: pd.DataFrame, y: np.ndarray, splits) -> np.ndarray:
     return oof
 
 
+def _one_permutation(proto, X: pd.DataFrame, yp: np.ndarray, n_splits: int, seed: int, groups) -> Tuple[float, float, float]:
+    """The whole protocol (screening, tuning, fitting) on shuffled ages; returns MAE, skill against the mean-age baseline, R2.
+
+    Everything it needs comes in as arguments and every random choice is fixed by ``seed`` and ``proto``'s own random state,
+    so the result does not depend on which process runs it or in what order.
+    """
+    splits_b = make_splits(yp, n_splits, seed, groups)
+    oof_b = _cv_once(proto, X, yp, splits_b)
+    base_b = np.empty(yp.size)
+    for tr, te in splits_b:
+        base_b[te] = yp[tr].mean()
+    mae_b = float(np.mean(np.abs(oof_b - yp)))
+    return mae_b, st.skill_score(mae_b, float(np.mean(np.abs(base_b - yp)))), st.basic_metrics(yp, oof_b)["r2"]
+
+
+def resolve_permutation_workers(requested: Optional[int], n_tasks: int) -> int:
+    """How many processes to use: what was asked for, else the CPU count capped at 8, never more than there are tasks."""
+    if requested is not None:
+        w = int(requested)
+    else:
+        w = min(os.cpu_count() or 1, 8)
+    return max(1, min(w, max(1, n_tasks)))
+
+
 def _check(stop: Optional[Callable[[], bool]]) -> None:
     if stop is not None and stop():
         raise RunCancelled("Validation cancelled.")
@@ -464,27 +491,44 @@ def run_validation(ds, cfg: Optional[ValidationConfig] = None, *, progress: Opti
             clocks_out.append(res)
             clock_cols[res["clock"]] = preds.reindex(X.index)
 
+    # Progress milestones follow the order in which the stages run, so that a progress bar never moves backwards: the
+    # cross-validation takes the first 0.85, the summary brings it to 0.90, the permutation test runs up to 0.95 (up to 0.99 when no
+    # ablation follows it) and the ablation takes what is left before 1.0 at the very end.
+    will_ablate = bool(cfg.ablation and contenders)
+    perm_end = 0.95 if will_ablate else 0.99
+
     # permutation null for the best model
     permutation = None
     if cfg.permutation_runs > 0 and contenders:
-        proto = zoo.build_pipeline(best, seed=cfg.seed, n_jobs=cfg.n_jobs, prep_kwargs=prep_kw)
         rng = np.random.default_rng(cfg.seed + 7)
+        perms = [rng.permutation(y) for _ in range(cfg.permutation_runs)]   # drawn up front: the same shuffles for any worker count
+        workers = resolve_permutation_workers(cfg.permutation_workers, cfg.permutation_runs)
+        # With several processes each model runs single-threaded, so that the processes do not fight over the CPUs.
+        proto = zoo.build_pipeline(best, seed=cfg.seed, n_jobs=(1 if workers > 1 else cfg.n_jobs), prep_kwargs=prep_kw)
         null_mae, null_skill, null_r2 = [], [], []
-        for b in range(cfg.permutation_runs):
+
+        def _take(b: int, res: Tuple[float, float, float]) -> None:
             _check(should_stop)
-            say("permutation", 0.9 + 0.09 * b / cfg.permutation_runs, f"Label-permutation run {b + 1}/{cfg.permutation_runs}")
-            yp = rng.permutation(y)
-            splits_b = make_splits(yp, cfg.n_splits, cfg.seed + 500 + b, groups)
-            oof_b = _cv_once(proto, X, yp, splits_b)
-            base_b = np.empty(n)
-            for tr, te in splits_b:
-                base_b[te] = yp[tr].mean()
-            mae_b = float(np.mean(np.abs(oof_b - yp)))
-            null_mae.append(mae_b)
-            null_skill.append(st.skill_score(mae_b, float(np.mean(np.abs(base_b - yp)))))
-            null_r2.append(st.basic_metrics(yp, oof_b)["r2"])
+            say("permutation", 0.9 + (perm_end - 0.9) * (b + 1) / cfg.permutation_runs, f"Label-permutation run {b + 1}/{cfg.permutation_runs}")
+            null_mae.append(res[0])
+            null_skill.append(res[1])
+            null_r2.append(res[2])
+
+        if workers == 1:
+            for b in range(cfg.permutation_runs):
+                _check(should_stop)
+                _take(b, _one_permutation(proto, X, perms[b], cfg.n_splits, cfg.seed + 500 + b, groups))
+        else:
+            from joblib import Parallel, delayed
+            jobs = (delayed(_one_permutation)(proto, X, perms[b], cfg.n_splits, cfg.seed + 500 + b, groups)
+                    for b in range(cfg.permutation_runs))
+            with warnings.catch_warnings():
+                # joblib warns when a cancelled run abandons queued tasks; that is exactly what cancelling means here.
+                warnings.filterwarnings("ignore", message=".*tasks have been successfully executed.*", category=UserWarning)
+                with Parallel(n_jobs=workers, backend="loky", return_as="generator") as parallel:
+                    for b, res in enumerate(parallel(jobs)):   # results arrive in order, as they finish
+                        _take(b, res)
         obs_mae = float(np.mean(np.abs(oofs[best][0] - y)))
-        obs_skill = models_out[best]["metrics"]["skill"]["mean"]
         permutation = {
             "model": best, "n_permutations": cfg.permutation_runs, "observed_mae": obs_mae,
             "null_mae_mean": float(np.mean(null_mae)), "null_mae_min": float(np.min(null_mae)),
@@ -511,7 +555,11 @@ def run_validation(ds, cfg: Optional[ValidationConfig] = None, *, progress: Opti
                          "missing_unit": "fraction of test entries removed completely at random, then median-imputed"}
 
     importance = _summarise_importance(X.columns, contenders, importances, coefs, models_out, ds)
-    ablation = _run_ablation(ds, best, prep_kw, splits_all[0], cfg, models_out, say, should_stop) if (cfg.ablation and contenders) else None
+
+    def ablation_say(stage: str, frac: float, msg: str) -> None:
+        say(stage, perm_end + (0.99 - perm_end) * frac, msg)
+
+    ablation = _run_ablation(ds, best, prep_kw, splits_all[0], cfg, models_out, ablation_say, should_stop) if will_ablate else None
 
     oof_table = pd.DataFrame({"chronological_age": y}, index=X.index)
     for m in model_ids:
@@ -597,7 +645,7 @@ def _run_ablation(ds, model_id, prep_kw, splits, cfg, models_out, say, should_st
     rows = []
     for i, (name, cols, kind) in enumerate(items):
         _check(should_stop)
-        say("ablation", 0.5 + 0.3 * i / len(items), f"Ablation: without {name}")
+        say("ablation", i / len(items), f"Ablation: without {name}")   # 0 to 1 within this stage; the caller places it
         sub = X.drop(columns=cols)
         pk = dict(prep_kw)
         if "log_columns" in pk:

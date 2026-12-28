@@ -23,13 +23,13 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 from bioage import paths
-from bioage.data.nhanes import BIOMARKERS, FEATURES
+from bioage.data.nhanes import FEATURES
 from bioage.evaluation.stats import basic_metrics, residual_acceleration
 
 PHENOAGE_INPUTS: Tuple[str, ...] = tuple(FEATURES)
@@ -232,20 +232,29 @@ class ClockSpec:
     supported: bool = True
     unsupported_reason: str = ""
     trained_on: str = ""
+    uses_age_input: bool = False            # chronological age is one of the formula's own inputs
+    fitted_on_datasets: Tuple[str, ...] = ()  # catalogue dataset ids whose samples were used to fit the published weights
+    # catalogue dataset ids that may have been among those samples (the paper does not settle it): treated as in-sample for
+    # ranking purposes, and reported as "may have been fitted" rather than "was fitted"
+    possibly_fitted_on_datasets: Tuple[str, ...] = ()
 
 
 CLOCKS: Dict[str, ClockSpec] = {c.id: c for c in [
     ClockSpec("phenoage", "PhenoAge (blood chemistry)", "clinical",
               "Levine ME, et al. An epigenetic biomarker of aging for lifespan and healthspan. Aging. 2018;10(4):573-591.",
-              trained_on="NHANES III (training) with mortality follow-up"),
+              trained_on="NHANES III (training) with mortality follow-up", uses_age_input=True),
     ClockSpec("horvath2013", "Horvath pan-tissue clock", "methylation",
               "Horvath S. DNA methylation age of human tissues and cell types. Genome Biol. 2013;14:R115.",
-              expected_n=353, transform="horvath", coefficient_file="horvath2013_coefficients.csv"),
+              expected_n=353, transform="horvath", coefficient_file="horvath2013_coefficients.csv",
+              trained_on="39 data sets described in the original paper. One of them is a large whole-blood study of healthy "
+                         "individuals that the paper cites to the group that deposited GSE40279, but the paper's text does not "
+                         "give the accession number, so whether it is the same series is not confirmed",
+              possibly_fitted_on_datasets=("geo_gse40279",)),
     ClockSpec("hannum2013", "Hannum blood clock", "methylation",
               "Hannum G, et al. Genome-wide methylation profiles reveal quantitative views of human aging rates. "
               "Mol Cell. 2013;49(2):359-367.",
               expected_n=71, transform="identity", coefficient_file="hannum2013_coefficients.csv",
-              trained_on="GSE40279 (in-sample if evaluated on that series)"),
+              trained_on="GSE40279 (in-sample if evaluated on that series)", fitted_on_datasets=("geo_gse40279",)),
     ClockSpec("grimage", "GrimAge", "methylation", "Lu AT, et al. DNA methylation GrimAge strongly predicts "
               "lifespan and healthspan. Aging. 2019;11(2):303-327.", supported=False,
               unsupported_reason="Needs DNAm surrogates for plasma proteins and smoking pack-years distributed by its authors."),
@@ -298,6 +307,39 @@ def predict_dnam(table: CoefficientTable, betas: pd.DataFrame, transform: str = 
                           "complete" if not missing else "partial")
 
 
+def _formula_inputs(dataset) -> pd.DataFrame:
+    """The columns a published formula may read: the model matrix plus the dataset's reference-only block, if it has one."""
+    ref = getattr(dataset, "reference_X", None)
+    return dataset.X if ref is None or ref.shape[1] == 0 else pd.concat([dataset.X, ref], axis=1)
+
+
+def reference_probe_ids() -> Dict[str, Any]:
+    """CpG identifiers of the official clock tables that are present in ``data/reference/``.
+
+    Used when a methylation series is built, so that the clocks can be scored with full coverage although a label-free
+    variance filter thins out the CpGs they need. Those CpGs are stored apart from the model matrix (``Dataset.reference_X``).
+    Never raises: a missing, unreadable or wrong-sized table is listed under ``skipped`` and contributes no probes.
+    """
+    probes: set = set()
+    tables: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    for spec in CLOCKS.values():
+        if not spec.supported or spec.kind != "methylation" or not spec.coefficient_file:
+            continue
+        p = coefficient_path(spec)
+        if p is None or not p.exists():
+            continue
+        try:
+            table = CoefficientTable.from_csv(p, name=spec.name, expected_n=spec.expected_n)
+        except ClockCoefficientError as exc:
+            skipped.append({"clock": spec.id, "reason": str(exc)})
+            continue
+        ids = {str(i) for i in table.weights.index}
+        probes |= ids
+        tables.append({"clock": spec.id, "name": spec.name, "file": table.source_file, "sha256": table.sha256, "n_probes": len(ids)})
+    return {"probes": probes, "tables": tables, "skipped": skipped}
+
+
 # ------------------------------------------------------------------ registry API
 def clock_status(dataset=None) -> List[Dict[str, Any]]:
     """Whether each clock can run on ``dataset`` (None = just describe the clocks)."""
@@ -334,7 +376,7 @@ def clock_status(dataset=None) -> List[Dict[str, Any]]:
                     if dataset is None:
                         row.update(state="ready", detail=f"{len(table.weights)} CpG weights loaded (sha256 {table.sha256[:12]}).")
                     else:
-                        have = int(table.weights.index.isin(dataset.X.columns).sum())
+                        have = int(table.weights.index.isin(_formula_inputs(dataset).columns).sum())
                         if have == len(table.weights):
                             row.update(state="ready", detail=f"All {have} clock CpGs are present.")
                         elif have == 0:
@@ -369,13 +411,15 @@ def evaluate_clock(clock_id: str, dataset, *, allow_partial: bool = False,
                  "mortality_score_median": float(np.nanmedian(res["mortality_score"]))}
         n_missing = int(pred.isna().sum())
         status = "complete"
-        caveats.append("PhenoAge was derived from NHANES III; it is not retrained here. Agreement with chronological "
-                       "age is not its design goal: it was trained to predict mortality risk.")
+        caveats.append("PhenoAge takes chronological age as one of its ten inputs, so its error against age is partly built in "
+                       "and is not an out-of-sample prediction of age. It is shown for reference and is not ranked against "
+                       "models that never see age. Its meaningful output is the acceleration (PhenoAge minus age). It was "
+                       "derived from NHANES III to predict mortality risk and is not retrained here.")
     else:
         if dataset.modality != "methylation":
             raise ClockUnavailable(f"{spec.name} needs a methylation dataset.")
         table = load_dnam_table(spec)
-        out = predict_dnam(table, dataset.X, spec.transform, allow_partial=allow_partial)
+        out = predict_dnam(table, _formula_inputs(dataset), spec.transform, allow_partial=allow_partial)
         pred = out.predicted_age
         n_missing = out.n_samples_nan
         status = out.status
@@ -383,6 +427,12 @@ def evaluate_clock(clock_id: str, dataset, *, allow_partial: bool = False,
                  "coefficient_file_sha256": table.sha256}
         if spec.trained_on:
             caveats.append(f"{spec.name} was trained on {spec.trained_on}.")
+        if dataset.id in spec.fitted_on_datasets:
+            caveats.append(f"{spec.name} was fitted on this series, so its error here is in-sample. It is shown for reference "
+                           "and is not ranked against models that were evaluated on held-out samples.")
+        elif dataset.id in spec.possibly_fitted_on_datasets:
+            caveats.append(f"{spec.name} may have been fitted on this series (not confirmed), so its error here may be in-sample. "
+                           "It is shown for reference and is not ranked against models that were evaluated on held-out samples.")
         if status == "partial":
             caveats.append("PARTIAL probe coverage: this score is not comparable with the published clock.")
     ok = pred.notna()
@@ -390,8 +440,17 @@ def evaluate_clock(clock_id: str, dataset, *, allow_partial: bool = False,
         raise ClockUnavailable(f"{spec.name}: fewer than three samples could be scored.")
     m = basic_metrics(dataset.y[ok], pred[ok])
     accel = residual_acceleration(dataset.y[ok].to_numpy(), pred[ok].to_numpy())
+    in_sample = dataset.id in spec.fitted_on_datasets
+    possibly = dataset.id in spec.possibly_fitted_on_datasets and not in_sample
+    reason = ("it takes chronological age as one of its inputs" if spec.uses_age_input
+              else "it was fitted on this series" if in_sample
+              else "it may have been fitted on this series (not confirmed)" if possibly
+              else "its probe coverage is partial" if status == "partial" else "")
     return {
         "clock": spec.id, "name": spec.name, "dataset": dataset.id, "status": status,
+        "uses_age_as_input": bool(spec.uses_age_input), "fitted_on_this_dataset": bool(in_sample),
+        "possibly_fitted_on_this_dataset": bool(possibly),
+        "rankable": not reason, "not_ranked_because": reason,
         "n_scored": int(ok.sum()), "n_not_scored": n_missing, "metrics": m, "caveats": caveats,
         "predictions": [{"sample_id": str(i), "chronological": float(dataset.y[i]), "predicted": float(pred[i]),
                          "residual_acceleration": float(a)}

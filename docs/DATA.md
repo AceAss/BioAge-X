@@ -12,20 +12,38 @@ BioAge-X separates three kinds of data and says which one you are looking at on 
 
 | Id | Contents | Samples x features |
 | --- | --- | --- |
-| `nhanes_2017_2018` | CDC NHANES blood chemistry: the nine PhenoAge inputs, ages 20 to 79 (the top-coded 80-and-over group is excluded) | cycle-dependent |
-| `nhanes_2015_2016` | the same variables for the previous cycle | cycle-dependent |
-| `nhanes_2015_2018` | both cycles pooled | cycle-dependent |
-| `geo_gse40279` | whole-blood 450k methylation (Hannum et al. 2013), most variable probes kept | 656 donors in the paper (not confirmed by a download here) x up to 20,000 |
+| `nhanes_2017_2018` | CDC NHANES blood chemistry: the nine PhenoAge inputs, ages 20 to 79 (the top-coded 80-and-over group is excluded) | 4,540 x 9 in the Windows run (see below) |
+| `nhanes_2015_2016` | the same variables for the previous cycle | 4,787 x 9 in the same run |
+| `nhanes_2015_2018` | both cycles pooled; see the note on the laboratory change below | cycle-dependent |
+| `geo_gse40279` | whole-blood 450k methylation (Hannum et al. 2013): the most variable probes, plus the CpGs of any official clock table in `data/reference/` | 656 x 20,000 (the 20,000 highest-variance of 473,034 probes) in the Windows run |
 | `synthetic_clinical` | 800 simulated people, nine biomarkers driven by age and a latent deviation | 800 x 9 |
 | `synthetic_methylation` | 400 simulated people, 1,200 probes (`cgSIM...` ids, which cannot collide with real Illumina ids) with planted age-associated probes | 400 x 1,200 |
 
 **Status of the real-cohort downloads.** The download code (`bioage/data/fetch.py`, `nhanes.py`, `geo.py`) accepts HTTPS only,
 writes to a temporary file and renames it only after the file validates (SAS transport files are parsed, GEO series matrices are
 checked), records every file's SHA-256 and size in `manifest.json`, reuses a file whose checksum still matches, reports a refresh that
-returns different bytes instead of accepting it, and never extracts an archive. It was tested against local stand-in servers.
-**It has not been run against the live CDC or NCBI servers**, because the development environment had no internet access. Your first
-download is therefore the first real test; failures name the file and the reason. If a provider has moved a file, set
-`BIOAGE_NHANES_BASE_URL` or `BIOAGE_GEO_BASE_URL` to a mirror.
+returns different bytes instead of accepting it, and never extracts an archive. In development it was tested against local stand-in
+servers only. The project owner has since run it once against the live servers (Windows 11, Python 3.12): the NHANES 2015-2016 and
+2017-2018 files and GEO series GSE40279 (a 1.18 GB download) were fetched, validated and parsed without error, and models were
+validated on them ([VALIDATION.md](VALIDATION.md)). That run has not been reproduced elsewhere, so a failure on your machine is still
+possible; failures name the file and the reason. If a provider has moved a file, set `BIOAGE_NHANES_BASE_URL` or
+`BIOAGE_GEO_BASE_URL` to a mirror.
+
+**Re-parsing a GEO series.** `bioage fetch geo_gse40279` reuses the downloaded file when its checksum still matches (`--refresh`
+downloads it again), so running it again costs only the parse (the real series took about 50 minutes to download and parse in the
+Windows run). Do this after you add a coefficient table to `data/reference/`: the build then also reads every CpG of that table and
+stores those that the variance filter dropped in a separate block (`reference_X`, saved as `reference_X.npz` next to the data set).
+Only the clocks read that block. A model is trained on the highest-variance probes alone, because a clock chose its CpGs using age
+labels, in the case of Hannum from the very samples of GSE40279, and offering them to a model would leak information about those
+labels into its candidate features. The model matrix, and so its fingerprint, is the same with or without the tables. The data set's
+notes say how many clock CpGs were found or that no table was present.
+
+**NHANES and the 2017-2018 laboratory change.** CDC documents that the standard biochemistry profile was measured with a different
+instrument at a different laboratory in 2017-2018 than in 2015-2016, and recommends adjusting for it for some analytes (among them
+albumin and alkaline phosphatase) when cycles are compared or combined ([CDC documentation for 2017-2018](https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/BIOPRO_J.htm)).
+BioAge-X applies no adjustment, so `nhanes_2015_2018` carries the cycle label in its metadata and every NHANES data set says so in
+its notes. If you pool the cycles, include `cycle` as a group or stratum in your own analysis, or apply CDC's published adjustment
+before importing the table with `bioage import`.
 
 ## The feature matrix
 

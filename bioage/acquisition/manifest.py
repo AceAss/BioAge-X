@@ -5,13 +5,11 @@ associating multi-omics files across local and external paths by sample ID.
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, Optional, Any, Tuple
 import yaml
 import json
 import pandas as pd
-import numpy as np
 
-from bioage.acquisition.base import CompatibilityLevel
 from bioage.utils.logger import get_logger
 
 logger = get_logger("bioage.acquisition.manifest")

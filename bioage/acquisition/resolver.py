@@ -4,7 +4,7 @@ Automatically routes accessions, identifiers, and URLs to their optimal reposito
 """
 
 import re
-from typing import Optional, Tuple, Dict, Any
+from typing import Tuple
 
 from bioage.utils.logger import get_logger
 

@@ -4,8 +4,6 @@ Accessions: S-BSST, S-EPMC.
 EMBL-EBI integrated repository for multi-omics study packages and life science literature data.
 """
 
-from pathlib import Path
-from typing import Dict, List, Optional, Any, Callable
 from bioage.acquisition.base import AccessType
 from bioage.acquisition.providers.arrayexpress import ArrayExpressProvider
 

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import io
 import threading
 import time
 
-import numpy as np
 import pytest
 import requests
 
@@ -187,7 +185,8 @@ def test_run_lifecycle_and_artifacts(api, done_run):
     model = api.get(f"/api/runs/{rid}/model").json()
     assert "bundle_sha256" not in model and model["dataset_kind"] == "synthetic" and "albumin_g_L" in model["feature_ranges"] if "feature_ranges" in model else True
     assert model["training"]["feature_ranges"]["albumin_g_L"]["median"] > 0
-    assert api.get(f"/api/runs/{rid}/explanation").json()["summary"]["max_efficiency_error"] < 1e-6
+    summary = api.get(f"/api/runs/{rid}/explanation").json()["summary"]
+    assert summary["max_efficiency_error"] <= summary["efficiency_tolerance"]
     assert api.post(f"/api/runs/{rid}/cancel").json() == {"cancelled": False}
     assert api.delete(f"/api/runs/{rid}").json() == {"deleted": True}
     assert api.get(f"/api/runs/{rid}").status_code == 404

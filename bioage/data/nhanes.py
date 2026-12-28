@@ -21,7 +21,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -44,6 +44,44 @@ CYCLES: Dict[str, NhanesCycle] = {
     "2015-2016": NhanesCycle("2015-2016", "I", 2015),
     "2017-2018": NhanesCycle("2017-2018", "J", 2017),
 }
+
+# CDC documents that the standard biochemistry profile (albumin, creatinine, glucose, alkaline phosphatase here) was measured with a
+# different instrument at a different laboratory in 2017-2018 than in 2015-2016, and recommends adjusting for the change for some
+# analytes, among them albumin and alkaline phosphatase, when the cycles are compared or combined. BioAge-X applies no adjustment: the
+# regression equations are CDC's to publish, and none is embedded here. Both data sets and external validations say so instead.
+LAB_CHANGE_URL = "https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/BIOPRO_J.htm"
+_LAB_SETUP = {"2015-2016": 1, "2017-2018": 2}   # cycles with the same number were measured with the same laboratory set-up
+
+
+def lab_setups(cycles: Iterable[str]) -> frozenset:
+    """The distinct laboratory set-ups behind a list of cycle labels (unknown labels are ignored)."""
+    return frozenset(_LAB_SETUP[c] for c in cycles if c in _LAB_SETUP)
+
+
+def lab_change_note(cycles: Sequence[str]) -> Optional[str]:
+    """Provenance note for a data set built from these cycles, or None when no documented change is involved."""
+    setups = lab_setups(cycles)
+    if not setups:
+        return None
+    what = ("The standard biochemistry profile was measured with a different instrument at a different laboratory in 2017-2018 "
+            "than in 2015-2016. CDC documents the change and recommends adjusting for it for some analytes, among them albumin "
+            f"and alkaline phosphatase, when the cycles are compared or combined ({LAB_CHANGE_URL}). BioAge-X applies no adjustment. ")
+    if len(setups) > 1:
+        return what + "This table pools both cycles, so the cycle label (kept in the sample metadata) can act as a batch effect."
+    return what + ("This table holds a single cycle, so the change does not act within it, but comparing it with the other cycle, for "
+                   "example in an external validation, mixes the two set-ups.")
+
+
+def lab_change_warning(train_cycles: Iterable[str], test_cycles: Iterable[str]) -> Optional[str]:
+    """Warning for an external validation between two NHANES cohorts measured with different laboratory set-ups, else None."""
+    a, b = lab_setups(train_cycles), lab_setups(test_cycles)
+    if not a or not b or a == b:
+        return None
+    return ("NHANES changed the instrument and laboratory for the standard biochemistry profile between the 2015-2016 and 2017-2018 "
+            "cycles, and CDC recommends adjusting for this for some analytes (among them albumin and alkaline phosphatase) when cycles are "
+            f"compared ({LAB_CHANGE_URL}). BioAge-X applies no adjustment, so part of the difference between these cohorts can be a "
+            "measurement difference rather than a difference between the populations.")
+
 
 # canonical feature name -> (unit, ordered candidate sources (component, variable, multiplier))
 BIOMARKERS: Dict[str, Tuple[str, List[Tuple[str, str, float]]]] = {
@@ -166,7 +204,7 @@ def harmonise_cycle(
     table.loc[table["crp_mg_dL"] <= 0, "crp_mg_dL"] = np.nan  # ln(CRP) is undefined at or below zero
 
     table["chronological_age"] = pd.to_numeric(merged["RIDAGEYR"], errors="coerce")
-    table["sex"] = merged["RIAGENDR"].map({1: "M", 2: "F", 1.0: "M", 2.0: "F"})
+    table["sex"] = merged["RIAGENDR"].map({1: "M", 2: "F"})
     table["exam_weight"] = pd.to_numeric(merged.get("WTMEC2YR"), errors="coerce") if "WTMEC2YR" in merged else np.nan
     table["race_ethnicity_code"] = pd.to_numeric(merged.get("RIDRETH1"), errors="coerce") if "RIDRETH1" in merged else np.nan
     table["cycle"] = cycle.label
@@ -209,7 +247,7 @@ def build_dataset(
         attrition[label] = counts
     full = pd.concat(tables)
 
-    years = sorted(int(l[:4]) for l in cycles) + sorted(int(l[-4:]) for l in cycles)
+    years = sorted(int(label[:4]) for label in cycles) + sorted(int(label[-4:]) for label in cycles)
     ds_id = f"nhanes_{min(years)}_{max(years)}"
     processing = []
     for label, c in attrition.items():
@@ -224,6 +262,9 @@ def build_dataset(
         "Glucose comes from the standard biochemistry profile and is not restricted to fasting participants.",
         "hs-CRP is converted from mg/L to mg/dL (x 0.1) because the PhenoAge coefficients are defined on ln(CRP in mg/dL).",
     ]
+    lab_note = lab_change_note(list(cycles))
+    if lab_note:
+        notes.append(lab_note)
     prov = Provenance(
         kind=KIND_REAL,
         source="CDC/NCHS National Health and Nutrition Examination Survey",

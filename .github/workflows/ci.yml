@@ -7,11 +7,21 @@ on:
 
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          # Version 2.0 passed on Linux but failed two tests on Windows (a line-ending fixture and a float32 tolerance).
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,3 +37,14 @@ jobs:
           pip install build
           python -m build --wheel
           python -c "import glob, zipfile; z = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); n = z.namelist(); assert any(x.endswith('web/static/index.html') for x in n) and any(x.endswith('reporting/assets/tokens.css') for x in n)"
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "ruff==0.17.6"
+      - name: Ruff with its default rules (selected explicitly in pyproject.toml)
+        run: ruff check .

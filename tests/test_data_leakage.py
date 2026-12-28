@@ -2,7 +2,6 @@
 Regression tests for data leakage prevention in BioAge-X Phase 1.
 """
 
-import pytest
 import numpy as np
 import pandas as pd
 from pathlib import Path

@@ -124,6 +124,9 @@ def _set_status(run_id: str, **updates: Any) -> Dict[str, Any]:
 
 
 # ----------------------------------------------------------------------------------------------- execute
+PROTOCOL_SHARE = 0.9   # the part of a validation run's progress bar that the protocol itself covers
+
+
 class _Throttle:
     """Write progress to disk at most a few times per second."""
 
@@ -171,7 +174,13 @@ def _execute_validation(run_id, d: Path, spec, ds, prog, should_stop) -> None:
     from bioage.reporting import render_html
 
     cfg = ValidationConfig.from_dict(spec["config"])
-    result = run_validation(ds, cfg, progress=prog, should_stop=should_stop)
+
+    def protocol_progress(stage: str, frac: float, msg: str) -> None:
+        # The protocol counts from 0 to 1 for itself. Fitting the final model, the attributions and the report come after it and
+        # take the last tenth of the bar, so that the bar never moves backwards (2.0 went from 100% back to 92%).
+        prog(stage, PROTOCOL_SHARE * float(frac), msg)
+
+    result = run_validation(ds, cfg, progress=protocol_progress, should_stop=should_stop)
     report = result.report
     report["kind"] = "validation"
     report["run"] = {"run_id": run_id, "label": spec.get("label"), "created_at": spec["created_at"]}
@@ -227,8 +236,10 @@ def get_run(run_id: str) -> Dict[str, Any]:
 
 def summarise_report(report: Dict[str, Any]) -> Dict[str, Any]:
     if report.get("kind") == "external":
+        tk, ek = report["train"]["kind"], report["test"]["kind"]
         return {"kind": "external", "model": report["model"], "mae": report["metrics"]["mae"], "r2": report["metrics"]["r2"],
-                "skill": report["metrics"]["skill"], "n_test": report["n_test"], "data_kind": report["test"]["kind"]}
+                "skill": report["metrics"]["skill"], "n_test": report["n_test"],
+                "data_kind": tk if tk == ek else "mixed"}  # the stamp covers both cohorts, not only the one that was scored
     best = report["best_model"]
     m = report["models"][best]["metrics"]
     return {"kind": "validation", "best_model": best, "mae": m["mae"]["mean"], "mae_ci95": m["mae"].get("ci95"),
@@ -261,7 +272,7 @@ def load_predictions(run_id: str) -> pd.DataFrame:
     f = run_dir(run_id) / "predictions.csv"
     if not f.exists():
         raise FileNotFoundError("This run has no predictions yet.")
-    return pd.read_csv(f, float_precision="round_trip")
+    return pd.read_csv(f)  # written with %.6g, so exact float parsing has nothing to add (and pandas 3.1 deprecates the option)
 
 
 def load_explanation(run_id: str) -> Dict[str, Any]:

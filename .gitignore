@@ -18,13 +18,18 @@ htmlcov/
 .env.*
 !.env.example
 
-# Everything BioAge-X writes while running (see docs/REPRODUCIBILITY.md)
+# Everything BioAge-X writes while running (see docs/reproducibility.md)
 /runs/
 /data/datasets/
 /data/raw/*
 !/data/raw/.gitkeep
-/data/cache/
-/data/processed/
+/data/cache/*
+!/data/cache/.gitkeep
+!/data/cache/integrations/
+/data/cache/integrations/*
+!/data/cache/integrations/.gitkeep
+/data/processed/*
+!/data/processed/.gitkeep
 
 # Official clock coefficient tables are third-party supplementary data: place them in data/reference/ yourself
 /data/reference/*

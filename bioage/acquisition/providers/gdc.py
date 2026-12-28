@@ -7,7 +7,6 @@ while strictly enforcing ACCESS RESTRICTED boundaries for dbGaP controlled data.
 
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Callable
-import pandas as pd
 
 from bioage.acquisition.base import (
     DatasetProvider,
@@ -27,6 +26,7 @@ from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
 from bioage.acquisition.provenance import DatasetProvenanceRecord
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.acquisition.providers.gdc")
 
@@ -157,7 +157,6 @@ class GDCProvider(DatasetProvider):
         )
 
     def get_download_options(self, accession: str) -> List[DownloadOption]:
-        clean_acc = accession.upper().strip()
         return [
             DownloadOption(
                 option_id="open_expression_clinical",
@@ -215,7 +214,7 @@ class GDCProvider(DatasetProvider):
     ) -> IngestionResult:
         require_files(download_result)
         primary = download_result.downloaded_files[0]
-        norm_dir = Path("data/processed")
+        norm_dir = bioage_paths.processed_dir()
         norm_path = norm_dir / f"gdc_{download_result.accession.lower().replace('-', '_')}_normalized.csv"
 
         out_path, profile = DatasetNormalizer.normalize_tabular_file(

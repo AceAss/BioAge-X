@@ -8,7 +8,6 @@ Provides cohort stratification, residual plotting datasets, and educational scie
 from typing import Dict, Any, List, Optional
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 from bioage.utils.logger import get_logger
 

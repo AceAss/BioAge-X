@@ -5,7 +5,7 @@ Retrieves protein-protein interaction networks, confidence scores, and evidence 
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import List, Optional, Tuple
 import time
 import httpx
 import pandas as pd
@@ -21,10 +21,10 @@ from bioage.integrations.base import (
 from bioage.integrations.cache import get_integration_cache, PersistentBiologicalCache
 from bioage.integrations.rate_limit import RateLimiter, retry_with_backoff
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.integrations.string")
 
-DEFAULT_EDGE_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "example" / "aging_network_edges.csv"
 
 
 class STRINGClient(BiologicalKnowledgeProvider, InteractionProvider):
@@ -44,7 +44,7 @@ class STRINGClient(BiologicalKnowledgeProvider, InteractionProvider):
         self.timeout = timeout
         self.cache = cache or get_integration_cache()
         self.enable_live = enable_live
-        self.edge_file_path = edge_file_path or DEFAULT_EDGE_FILE
+        self.edge_file_path = edge_file_path or bioage_paths.data_dir() / "example" / "aging_network_edges.csv"
         self.rate_limiter = RateLimiter(requests_per_second=2.5, provider_name="STRING")
         self.last_health: Optional[ProviderHealth] = None
 

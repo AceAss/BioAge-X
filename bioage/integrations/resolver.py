@@ -5,7 +5,7 @@ resolves canonical HGNC symbols and Ensembl IDs via EnsemblClient with caching,
 detects ambiguities without hallucination, and preserves rigorous biological provenance.
 """
 
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional
 import re
 from datetime import datetime, timezone
 

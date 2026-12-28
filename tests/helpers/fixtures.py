@@ -73,9 +73,12 @@ def write_series_matrix(path: Path, ages: List[object], probes: Dict[str, List[o
                         accession: str = "GSE40279", gz: bool = True, truncate: bool = False) -> Path:
     n = len(ages)
     gsm = [f"GSM{1000 + i}" for i in range(n)]
-    q = lambda xs: "\t".join(f'"{x}"' for x in xs)
+
+    def q(xs):
+        return "\t".join(f'"{x}"' for x in xs)
+
     lines = [
-        f'!Series_title\t"Fixture methylation series"',
+        '!Series_title\t"Fixture methylation series"',
         f'!Series_geo_accession\t"{accession}"',
         '!Series_platform_id\t"GPL13534"',
         "!Sample_title\t" + q([f"sample {i}" for i in range(n)]),
@@ -96,5 +99,6 @@ def write_series_matrix(path: Path, ages: List[object], probes: Dict[str, List[o
         with gzip.open(path, "wb") as fh:
             fh.write(text.encode())
     else:
+        # Bytes, not write_text(): text mode would turn "\n" into "\r\n" on Windows and make the fixture differ by platform.
         Path(path).write_bytes(text.encode("utf-8"))
     return Path(path)

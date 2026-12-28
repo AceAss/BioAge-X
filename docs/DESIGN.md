@@ -9,14 +9,15 @@ replaced it instead of restyling it.
 
 **Provenance is always visible.** Every run and every dataset carries a stamp that says whether the data are real, simulated or
 uploaded. A model trained on anything but real data repeats that on the Predict page, where it is easiest to forget. The standalone
-report opens with the same stamp.
+report opens with the same stamp. An external run on two cohorts of different kinds is stamped *Mixed data*, in the report and in the
+run list, and the form for starting one says so before it is started.
 
 **Colour carries meaning and nothing else.**
 
 | Colour | Means |
 | --- | --- |
 | Blue (`--s1`) | trained models, and the data under study |
-| Orange (`--s2`) | published formulas such as PhenoAge, which were not trained on this data |
+| Orange (`--s2`) | published formulas that were not trained on this data and are ranked against the models (a coefficient-file clock scored on all of its probes). PhenoAge is not ranked, so it is not drawn in the model-comparison figure; it has a table of its own, "Reference formulas, not ranked" |
 | Grey (`--base`) | the baseline that always guesses the average age |
 | Amber (`--warn-*`) | the data are simulated or uploaded |
 | Red and blue bars (`--raise`, `--lower`) | a measurement pushes the predicted age up or down |

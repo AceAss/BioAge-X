@@ -2,7 +2,6 @@
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from bioage.evaluation.metrics import evaluate_predictions
 from bioage.evaluation.acceleration import compute_age_acceleration, summarize_acceleration_cohort

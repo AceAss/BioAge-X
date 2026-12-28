@@ -6,17 +6,9 @@ without uncontrolled downloads of massive raw matrix files.
 """
 
 from typing import Dict, List, Optional, Any
-from pathlib import Path
 import re
-from datetime import datetime, timezone
 
-from bioage.integrations.base import (
-    BiologicalKnowledgeProvider,
-    DatasetProvider,
-    KnowledgeStatus,
-    ProviderHealth,
-    GeoDatasetMetadata,
-)
+from bioage.integrations.base import BiologicalKnowledgeProvider, DatasetProvider, ProviderHealth, GeoDatasetMetadata
 from bioage.integrations.cache import get_integration_cache, PersistentBiologicalCache
 from bioage.integrations.ncbi_client import NCBIClient
 from bioage.utils.logger import get_logger

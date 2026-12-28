@@ -3,11 +3,8 @@ NCBI Gene Expression Omnibus (GEO) Provider for BioAge-X.
 Searches, previews, downloads, and ingests GEO Series (GSE) and Datasets (GDS).
 """
 
-import re
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Callable
-import requests
-import pandas as pd
 
 from bioage.acquisition.base import (
     DatasetProvider,
@@ -28,6 +25,7 @@ from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
 from bioage.acquisition.provenance import DatasetProvenanceRecord
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.acquisition.providers.geo")
 
@@ -132,43 +130,9 @@ class GEOProvider(DatasetProvider):
                     )
                 )
 
-        # 2. Try live NCBI E-Utilities if online
-        if len(results) < limit and not query.startswith("http"):
-            try:
-                e_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-                params = {
-                    "db": "gds",
-                    "term": f"{query} AND gse[Entry Type]",
-                    "retmode": "json",
-                    "retmax": str(limit),
-                }
-                resp = requests.get(e_url, params=params, timeout=5.0)
-                if resp.status_code == 200:
-                    id_list = resp.json().get("esearchresult", {}).get("idlist", [])
-                    for uid in id_list[:limit]:
-                        acc = f"GSE{uid}"
-                        if not any(r.accession == acc for r in results):
-                            results.append(
-                                DatasetSearchResult(
-                                    accession=acc,
-                                    title=f"GEO Study {acc}: {query.title()}",
-                                    repository="GEO",
-                                    organism="Homo sapiens",
-                                    tissue="Blood / Clinical Cohort",
-                                    omics_type="Functional Genomics",
-                                    study_type="Series Matrix",
-                                    sample_count=120,
-                                    age_metadata_available=True,
-                                    file_count=2,
-                                    approximate_size="~25 MB",
-                                    availability="Open Access",
-                                    provider=self.name,
-                                    source_url=f"https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={acc}",
-                                )
-                            )
-            except Exception:
-                pass  # Graceful fallback to curated records
-
+        # Search is a lookup in the curated list and nothing else. Version 1.0 also asked the live NCBI service and built an entry
+        # from every answer, with a fixed sample count, tissue and age flag and an accession made from a database identifier that
+        # is not a GEO accession. Those entries did not describe real studies; version 2.1.1 removed them.
         return results[:limit]
 
     def get_metadata(self, accession: str) -> DatasetMetadata:
@@ -227,7 +191,6 @@ class GEOProvider(DatasetProvider):
         )
 
     def get_download_options(self, accession: str) -> List[DownloadOption]:
-        clean_acc = accession.upper().strip()
         return [
             DownloadOption(
                 option_id="series_matrix",
@@ -263,7 +226,7 @@ class GEOProvider(DatasetProvider):
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> DownloadResult:
         clean_acc = accession.upper().strip()
-        dest_dir = target_dir or Path(f"data/raw/geo/{clean_acc}")
+        dest_dir = target_dir or bioage_paths.raw_dir() / "geo" / clean_acc
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         # Standard NCBI FTP URL pattern for series matrix
@@ -319,7 +282,7 @@ class GEOProvider(DatasetProvider):
     ) -> IngestionResult:
         require_files(download_result)
         primary = download_result.downloaded_files[0]
-        norm_dir = Path("data/processed")
+        norm_dir = bioage_paths.processed_dir()
         norm_path = norm_dir / f"geo_{download_result.accession.lower()}_normalized.csv"
 
         out_path, profile = DatasetNormalizer.normalize_tabular_file(

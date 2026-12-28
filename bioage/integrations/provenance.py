@@ -13,10 +13,10 @@ from datetime import datetime, timezone
 
 from bioage.integrations.base import KnowledgeStatus
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.integrations.provenance")
 
-DEFAULT_PROVENANCE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache" / "provenance"
 
 
 @dataclass
@@ -46,7 +46,7 @@ class BiologicalProvenanceTracker:
     """Manages biological lineage and provenance records per experiment."""
 
     def __init__(self, storage_dir: Optional[Path] = None):
-        self.storage_dir = storage_dir or DEFAULT_PROVENANCE_DIR
+        self.storage_dir = storage_dir or bioage_paths.cache_dir() / "provenance"
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self._active_events: Dict[str, List[ProvenanceEvent]] = {}
 

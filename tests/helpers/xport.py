@@ -14,7 +14,6 @@ import struct
 from pathlib import Path
 from typing import Dict, Optional
 
-import numpy as np
 import pandas as pd
 
 _CARD = 80

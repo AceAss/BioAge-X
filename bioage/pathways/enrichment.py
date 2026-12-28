@@ -8,7 +8,7 @@ from typing import Dict, List, Any, Optional
 import numpy as np
 from scipy import stats
 
-from bioage.pathways.database import PATHWAY_KNOWLEDGE_BASE, ALL_PATHWAY_GENES
+from bioage.pathways.database import PATHWAY_KNOWLEDGE_BASE
 from bioage.utils.logger import get_logger
 
 logger = get_logger("bioage.pathways.enrichment")

@@ -40,7 +40,7 @@ export async function render(root) {
 
     h("h2", null, "What has been checked"),
     p("The automated tests run the statistics against simulated cohorts with a known answer. They check that planted age-related features are recovered, that models trained on shuffled ages fall back to the baseline, that prediction intervals cover about their stated share of held-out samples, that attributions add up to each prediction, and that preprocessing never sees held-out samples. The data layer is tested end to end with hand-written files in the real formats (NHANES SAS transport files and GEO series matrices) served from a local stand-in for the download servers."),
-    p(b("Not checked here: "), "live downloads from CDC and NCBI. If the real files differ from what the readers expect, a download stops with a message instead of guessing. The optional XGBoost and SHAP integrations are used only when those packages are installed, and are never silently replaced by something else."),
+    p(b("Checked only once, on another machine: "), "live downloads from CDC and NCBI. The project owner ran them once on Windows 11, and nobody has reproduced that run; docs/VALIDATION.md has the results and what they do not show. If the real files differ from what the readers expect, a download stops with a message instead of guessing. The optional XGBoost and SHAP integrations are used only when those packages are installed, and are never silently replaced by something else."),
 
     h("h2", null, "Limits you should keep in mind"),
     h("ul", { class: "prose" },

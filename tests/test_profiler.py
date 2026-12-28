@@ -1,8 +1,6 @@
 """Unit tests for DatasetProfiler and Ingestion in BioAge-X."""
 
-import numpy as np
 import pandas as pd
-import pytest
 
 from bioage.ingestion.profiler import DatasetProfiler
 

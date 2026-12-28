@@ -16,8 +16,15 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 
+from bioage.data.nhanes import lab_change_warning
 from bioage.evaluation import stats as st
 from bioage.models import zoo
+
+# Conventional cut-offs, not tuned on any data in this repository: an AUC of 0.7 is the usual lower bound of "acceptable"
+# discrimination, and a standardised mean difference of 0.5 is Cohen's "medium" effect. A cohort pair that crosses either
+# line is flagged so that a large error is not read as a failure of the model alone.
+SHIFT_AUC_WARN = 0.70
+SHIFT_SMD_WARN = 0.5
 
 
 def covariate_shift(train_X: pd.DataFrame, test_X: pd.DataFrame, seed: int = 0, max_rows: int = 3000) -> Dict[str, Any]:
@@ -41,7 +48,32 @@ def covariate_shift(train_X: pd.DataFrame, test_X: pd.DataFrame, seed: int = 0, 
         auc = float(roc_auc_score(lab, prob))
     return {"adversarial_auc": auc,
             "adversarial_note": "Cross-validated AUC of a classifier separating the two cohorts: 0.5 = indistinguishable, 1.0 = trivially separable.",
+            "smd_note": "Difference of the cohort means in units of the training cohort's standard deviation.",
+            "thresholds": {"adversarial_auc": SHIFT_AUC_WARN, "abs_smd": SHIFT_SMD_WARN},
             "largest_standardised_mean_differences": [{"feature": str(k), "smd": float(v)} for k, v in top.items()]}
+
+
+def shift_warnings(shift: Dict[str, Any]) -> List[str]:
+    """Plain-language warnings for a cohort pair whose measurements differ enough to affect transfer."""
+    out: List[str] = []
+    auc = shift.get("adversarial_auc")
+    if auc is not None and auc >= SHIFT_AUC_WARN:
+        out.append(f"The two cohorts are easy to tell apart from their measurements (adversarial AUC {auc:.2f}; 0.5 means "
+                   "indistinguishable). A different assay, instrument, protocol or population can raise the error here.")
+    big = [d for d in shift.get("largest_standardised_mean_differences", []) if abs(d["smd"]) >= SHIFT_SMD_WARN]
+    if big:
+        names = ", ".join(f"{d['feature']} ({d['smd']:+.2f} SD)" for d in big[:3]) + (f" and {len(big) - 3} more" if len(big) > 3 else "")
+        out.append(f"Large difference in the cohort means: {names}. Differences this size often come from a change of laboratory "
+                   "method, units or population rather than from ageing; read the data documentation before interpreting the error.")
+    return out
+
+
+def _nhanes_cycles(ds) -> List[str]:
+    """Cycle labels of an NHANES data set built by BioAge-X (read from its attrition table, so 2.0 data sets qualify too)."""
+    if "National Health and Nutrition Examination Survey" not in (getattr(ds.provenance, "source", "") or ""):
+        return []
+    attrition = (getattr(ds, "extras", None) or {}).get("attrition")
+    return [str(k) for k in attrition] if isinstance(attrition, dict) else []
 
 
 def external_validation(train_ds, test_ds, model_id: str = "ridge", *, seed: int = 0, n_bootstrap: int = 500,
@@ -78,6 +110,11 @@ def external_validation(train_ds, test_ds, model_id: str = "ridge", *, seed: int
         warnings_out.append("Large systematic bias: predictions are shifted relative to chronological age in the external cohort.")
     if train_ds.provenance.kind != "real" or test_ds.provenance.kind != "real":
         warnings_out.append("At least one cohort is simulated or uploaded; treat this as a software check, not scientific evidence.")
+    shift = covariate_shift(Xtr, Xte, seed=seed)
+    warnings_out.extend(shift_warnings(shift))
+    lab = lab_change_warning(_nhanes_cycles(train_ds), _nhanes_cycles(test_ds))
+    if lab:
+        warnings_out.append(lab)
 
     return {
         "model": model_id, "train_dataset": train_ds.id, "test_dataset": test_ds.id,
@@ -85,7 +122,7 @@ def external_validation(train_ds, test_ds, model_id: str = "ridge", *, seed: int
         "metrics": metrics, "ci95": {k: list(v) for k, v in ci.items()},
         "baseline_mae": base_mae,
         "age_range": {"train": [lo, hi], "test": [float(yte.min()), float(yte.max())], "test_fraction_outside_train_range": outside},
-        "shift": covariate_shift(Xtr, Xte, seed=seed), "warnings": warnings_out,
+        "shift": shift, "warnings": warnings_out,
         "predictions": [{"sample_id": str(i), "chronological": float(a), "predicted": float(b)}
                         for i, a, b in zip(test_ds.X.index, yte, pred)],
     }

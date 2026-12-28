@@ -15,10 +15,11 @@ import time
 import shutil
 import hashlib
 from pathlib import Path
-from typing import Optional, Callable, Dict, Any, Tuple
+from typing import Optional, Callable, Dict, Tuple
 import requests
 
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.acquisition.downloader")
 
@@ -49,7 +50,7 @@ class DownloadManager:
     """Manages secure, streaming, and resumable file downloads."""
 
     def __init__(self, target_root: Optional[Path] = None):
-        self.target_root = target_root or Path("data/raw")
+        self.target_root = target_root or bioage_paths.raw_dir()
         self.target_root.mkdir(parents=True, exist_ok=True)
         self._cancellation_flags: Dict[str, bool] = {}
 

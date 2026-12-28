@@ -5,12 +5,12 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 import shutil
 import time
 
 import joblib
 import numpy as np
-import pandas as pd
 import pytest
 
 from bioage import runs
@@ -120,6 +120,36 @@ def test_html_report_is_self_contained_and_labelled(use_shared):
     assert "| Method |" in md and "simulated" in md.lower()
 
 
+def test_phenoage_is_listed_apart_from_the_ranked_comparison(use_shared):
+    """PhenoAge takes age as an input, so drawing its error next to age-blind models would mislead."""
+    html = (use_shared["runs"] / use_shared["id"] / "report.html").read_text()
+    figure_one = re.search(r"<figure.*?</figure>", html, re.S).group(0)
+    assert "Mean absolute error by method" in figure_one and "PhenoAge" not in figure_one
+    block = html.split("Reference formulas, not ranked", 1)[1]
+    assert "PhenoAge (blood chemistry)" in block and "It takes chronological age as one of its inputs." in block
+    md = render_markdown(runs.load_report(use_shared["id"]))
+    assert "(published formula)" not in md and "not ranked against the trained models" in md.lower()
+
+
+def test_reports_written_before_2_1_keep_phenoage_apart_too(use_shared):
+    """Version 2.0 reports carry no ranking flag; viewing one in a newer version must not put PhenoAge back in the figure."""
+    rep = runs.load_report(use_shared["id"])
+    for c in rep["reference_clocks"]:
+        for key in ("rankable", "not_ranked_because", "uses_age_as_input", "fitted_on_this_dataset"):
+            c.pop(key, None)
+    html = render_html(rep)
+    assert "PhenoAge" not in re.search(r"<figure.*?</figure>", html, re.S).group(0)
+    assert "It takes chronological age as one of its inputs." in html.split("Reference formulas, not ranked", 1)[1]
+
+
+def test_an_external_run_is_stamped_mixed_when_the_two_cohorts_differ_in_kind():
+    base = {"kind": "external", "model": "ridge", "metrics": {"mae": 5.0, "r2": 0.5, "skill": 0.4}, "n_test": 10}
+    for train, test, expected in [("real", "real", "real"), ("synthetic", "synthetic", "synthetic"),
+                                  ("real", "synthetic", "mixed"), ("synthetic", "real", "mixed"), ("real", "upload", "mixed")]:
+        got = runs.summarise_report({**base, "train": {"kind": train}, "test": {"kind": test}})
+        assert got["data_kind"] == expected, (train, test)
+
+
 def test_report_escapes_untrusted_names(use_shared):
     rep = runs.load_report(use_shared["id"])
     oof = runs.load_predictions(use_shared["id"]).set_index("sample_id")
@@ -139,7 +169,7 @@ def test_report_escapes_untrusted_names(use_shared):
 def test_explanation_is_efficient_and_labelled_with_its_method(use_shared):
     ex = runs.load_explanation(use_shared["id"])
     assert ex["summary"]["method"] in ("linear_exact", "sampling_shapley", "shap_tree")
-    assert ex["summary"]["max_efficiency_error"] < 1e-6
+    assert ex["summary"]["max_efficiency_error"] <= ex["summary"]["efficiency_tolerance"]
     assert ex["points"] and all(len(v["value"]) == len(v["phi"]) for v in ex["points"].values())
 
 
@@ -283,6 +313,23 @@ def test_manager_runs_jobs_in_the_background_and_reports_progress():
         assert mgr.cancel(rid) is False  # nothing left to cancel
     finally:
         mgr.shutdown()
+
+
+def test_the_progress_of_a_run_never_moves_backwards(monkeypatch):
+    # Version 2.0 showed 100% when the validation ended and 92% while the final model was fitted afterwards.
+    seen = []
+    original = runs._set_status
+
+    def spy(run_id, **updates):
+        if "progress" in updates:
+            seen.append(updates["progress"])
+        return original(run_id, **updates)
+
+    monkeypatch.setattr(runs, "_set_status", spy)
+    rid = _small_run("monotone", {"permutation_runs": 2, "ablation": True, "stress": True})
+    assert runs.execute_run(rid)["state"] == "completed"
+    assert len(seen) > 5 and seen == sorted(seen), seen
+    assert seen[-1] == 1.0 and max(seen[:-1]) < 1.0
 
 
 def test_cancelling_before_the_job_starts(monkeypatch):

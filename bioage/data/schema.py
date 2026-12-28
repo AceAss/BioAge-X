@@ -84,6 +84,11 @@ class Dataset:
     description: str = ""
     extras: Dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=utc_now)
+    # Columns that only published reference formulas may read, such as the CpGs of a clock that are not in ``X``. A model is
+    # trained on ``X`` alone: the clocks chose their CpGs with age labels, often from the samples evaluated here, so offering
+    # those columns to a model would let information about the labels into its candidate features. Same samples as ``X``,
+    # no column in common with it; not part of the fingerprint.
+    reference_X: Optional[pd.DataFrame] = None
 
     def __post_init__(self) -> None:
         self.X = self.X.copy()
@@ -123,6 +128,22 @@ class Dataset:
         if not self.feature_groups:
             self.feature_groups = {self.modality: list(self.X.columns)}
 
+        if self.reference_X is not None:
+            ref = self.reference_X.copy()
+            ref.index = ref.index.astype(str)
+            ref.columns = ref.columns.astype(str)
+            if not ref.index.is_unique or set(ref.index) != set(self.X.index):
+                raise ValueError("The reference block must cover exactly the samples of the feature matrix.")
+            ref = ref.reindex(self.X.index)
+            ref = ref.loc[:, ~ref.columns.isin(self.X.columns)]      # a column already in X is read from X
+            if not ref.columns.is_unique:
+                raise ValueError("Reference feature names must be unique.")
+            non_numeric = [c for c in ref.columns if not pd.api.types.is_numeric_dtype(ref[c])]
+            if non_numeric:
+                raise ValueError(f"The reference block must be numeric; non-numeric columns: {non_numeric[:5]}")
+            ref.index.name = None
+            self.reference_X = _canonical_features(ref) if ref.shape[1] else None
+
     # ------------------------------------------------------------------ views
     @property
     def n_samples(self) -> int:
@@ -131,6 +152,11 @@ class Dataset:
     @property
     def n_features(self) -> int:
         return int(self.X.shape[1])
+
+    @property
+    def n_reference_features(self) -> int:
+        """Columns that only reference formulas read (not counted in ``n_features``)."""
+        return 0 if self.reference_X is None else int(self.reference_X.shape[1])
 
     def fingerprint(self) -> str:
         """SHA-256 over feature names, sample ids, values and target (order-sensitive)."""
@@ -174,6 +200,8 @@ class Dataset:
             "created_at": self.created_at,
             "meta_columns": [str(c) for c in self.meta.columns],
         }
+        if self.n_reference_features:
+            out["n_reference_features"] = self.n_reference_features
         for col in ("sex",):
             if col in self.meta.columns:
                 vc = self.meta[col].astype("object").fillna("unknown").astype(str).value_counts()
@@ -191,12 +219,17 @@ class Dataset:
             # X and y are stored in binary so that a reload is bit-for-bit identical (CSV float parsing is not).
             # The target is also written into meta.csv, purely so that the table is readable on its own.
             np.savez_compressed(tmp / "X.npz", X=self.X.to_numpy(), y=self.y.to_numpy(dtype=np.float64))
+            reference_columns: List[str] = []
+            if self.reference_X is not None and self.reference_X.shape[1]:
+                np.savez_compressed(tmp / "reference_X.npz", X=self.reference_X.to_numpy())
+                reference_columns = list(self.reference_X.columns)
             meta = self.meta.copy()
             meta.insert(0, self.target, self.y.to_numpy())
             meta.to_csv(tmp / "meta.csv", index_label="sample_id")
             (tmp / "axes.json").write_text(json.dumps({
                 "columns": list(self.X.columns),
                 "index": list(self.X.index),
+                "reference_columns": reference_columns,
             }))
             (tmp / "dataset.json").write_text(json.dumps({
                 "id": self.id,
@@ -228,8 +261,13 @@ class Dataset:
             values = z["X"]
             y_exact = z["y"] if "y" in z.files else None
         X = pd.DataFrame(values, index=axes["index"], columns=axes["columns"])
-        meta = pd.read_csv(path / "meta.csv", index_col="sample_id", dtype={"sample_id": str},
-                           float_precision="round_trip")
+        reference_X = None
+        if axes.get("reference_columns") and (path / "reference_X.npz").exists():
+            with np.load(path / "reference_X.npz") as zr:
+                reference_X = pd.DataFrame(zr["X"], index=axes["index"], columns=axes["reference_columns"])
+        # No float_precision argument: pandas 3.1 deprecates it, and nothing here needs it. The target and the features come
+        # back bit-exact from X.npz (the fingerprint hashes only those), and the CSV is a readable copy of the metadata.
+        meta = pd.read_csv(path / "meta.csv", index_col="sample_id", dtype={"sample_id": str})
         meta.index = meta.index.astype(str)
         target = info.get("target", TARGET_COLUMN)
         y_csv = meta.pop(target)
@@ -239,5 +277,5 @@ class Dataset:
             provenance=Provenance.from_dict(info["provenance"]), target=target,
             feature_groups=info.get("feature_groups", {}), feature_units=info.get("feature_units", {}),
             description=info.get("description", ""), extras=info.get("extras", {}),
-            created_at=info.get("created_at", utc_now()),
+            created_at=info.get("created_at", utc_now()), reference_X=reference_X,
         )

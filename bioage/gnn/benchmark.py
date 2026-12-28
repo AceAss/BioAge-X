@@ -11,12 +11,11 @@ Implements:
 """
 
 import time
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any
 import networkx as nx
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from sklearn.metrics import (
     mean_squared_error,
     mean_absolute_error,

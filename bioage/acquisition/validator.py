@@ -6,9 +6,8 @@ assigns scientific compatibility tiers for BioAge-X ingestion.
 
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import List
 import pandas as pd
-import numpy as np
 
 from bioage.acquisition.base import CompatibilityLevel, ValidationResult
 from bioage.utils.logger import get_logger

@@ -29,7 +29,8 @@ p{margin:.6rem 0}
 .prose b{font-weight:600}
 .muted{color:var(--ink-3)}
 .small{font-size:13px}
-.sheet-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:24px;align-items:start}
+.sheet-head{display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,300px);gap:24px;align-items:start}
+.sheet-head h1{overflow-wrap:anywhere}
 @media(max-width:760px){.sheet-head{grid-template-columns:1fr}}
 
 .btn{font:600 14px/1.2 var(--sans);padding:9px 14px;border-radius:3px;border:1px solid var(--control);background:var(--sheet);color:var(--ink);cursor:pointer;text-decoration:none;display:inline-block}
@@ -69,7 +70,7 @@ tr.best td{font-weight:600}
 .tablewrap{overflow-x:auto;margin:.4rem 0 1rem}
 
 .stamp{display:inline-block;font:600 12.5px/1.5 var(--sans);border:1.5px solid var(--ink-2);color:var(--ink-2);padding:0 8px;border-radius:2px;white-space:nowrap}
-.stamp.synthetic{border-color:var(--warn-line);color:var(--warn-ink);background:var(--warn-wash)}
+.stamp.synthetic,.stamp.mixed{border-color:var(--warn-line);color:var(--warn-ink);background:var(--warn-wash)}
 .stamp.upload{border-color:var(--rule-2)}
 .stamp.state-failed{border-color:var(--bad);color:var(--bad);background:var(--bad-wash)}
 .stamp.state-running,.stamp.state-queued{border-color:var(--accent);color:var(--accent);background:var(--accent-wash)}
@@ -78,7 +79,7 @@ tr.best td{font-weight:600}
 .note.info{border-color:var(--accent);background:var(--accent-wash);color:var(--ink)}
 .note b{font-weight:600}
 
-.label{border:1px solid var(--rule-2);padding:10px 14px;font-size:12.5px;min-width:270px;background:var(--sheet)}
+.label{border:1px solid var(--rule-2);padding:10px 14px;font-size:12.5px;min-width:0;background:var(--sheet)}
 .label dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:3px 14px}
 .label dt{color:var(--ink-3)}
 .label dd{margin:0;overflow-wrap:anywhere}

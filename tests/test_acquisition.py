@@ -14,33 +14,19 @@ Tests:
 10. Clock compatibility engine across all 5 clocks (Horvath, Hannum, PhenoAge, GrimAge, DunedinPACE).
 """
 
-import os
-import tarfile
 import zipfile
 import pytest
 import pandas as pd
-import numpy as np
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from bioage.acquisition.base import (
-    DatasetSearchResult,
-    DatasetMetadata,
-    DownloadOption,
-    CompatibilityLevel,
-)
-from bioage.acquisition.registry import (
-    DatasetProviderRegistry,
-    BiologicalKnowledgeProviderRegistry,
-    get_dataset_provider_registry,
-    get_biological_knowledge_provider_registry,
-)
+from bioage.acquisition.base import CompatibilityLevel
+from bioage.acquisition.registry import get_dataset_provider_registry, get_biological_knowledge_provider_registry
 from bioage.acquisition.resolver import RepositoryResolver
 from bioage.acquisition.extractor import SafeArchiveExtractor, ArchiveExtractionSecurityError
 from bioage.acquisition.downloader import DownloadManager
 from bioage.acquisition.validator import DatasetValidator
-from bioage.acquisition.normalizer import DatasetNormalizer
-from bioage.acquisition.manifest import ManifestImporter, ManifestValidationError
+from bioage.acquisition.manifest import ManifestImporter
 from bioage.acquisition.multi_omics import MultiOmicsAssembler
 from bioage.acquisition.provenance import DatasetProvenanceRecord
 from bioage.acquisition.cache import AcquisitionCache, CacheStatus
@@ -56,7 +42,6 @@ from bioage.acquisition.providers import (
     PRIDEProvider,
     ProteomeXchangeProvider,
     MetaboLightsProvider,
-    GenericURLProvider,
 )
 
 
@@ -509,3 +494,28 @@ def test_no_provider_download_method_builds_a_table():
                     called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
                     assert called not in forbidden, f"{path.name}: {cls.name}.download calls {called}"
     assert inspected >= 9
+
+
+def test_geo_search_answers_from_the_curated_list_and_makes_no_network_call(monkeypatch):
+    # Version 1.0 also asked the live NCBI service and built an entry from every answer, with a made-up sample count, tissue and
+    # age flag, under an accession made from a database identifier that is not a GEO accession. Search is now a plain lookup in
+    # the curated list. Name lookups are what every connection starts with, so record them and fail on the first one.
+    import socket
+
+    lookups = []
+
+    def refuse(host, *args, **kwargs):
+        lookups.append(host)
+        raise OSError("no network in tests")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    geo = GEOProvider()
+    # a limit far above the number of curated matches is what used to send the query on to NCBI
+    results = geo.search("aging blood DNA methylation", limit=50)
+    curated = {entry["accession"] for entry in GEOProvider.CURATED_AGING_INDEX}
+
+    assert lookups == []
+    assert results, "the curated list should match this query"
+    assert {r.accession for r in results} <= curated
+    assert geo.search("zzzz-no-such-study", limit=50) == []
+    assert lookups == []

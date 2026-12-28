@@ -36,7 +36,7 @@ export const fmt = {
   ci: (m, d = 2) => (m && m.ci95 ? `${fmt.num(m.mean, d)} [${fmt.num(m.ci95[0], d)}, ${fmt.num(m.ci95[1], d)}]` : fmt.num(m && m.mean, d)),
 };
 
-export const KIND = { real: "Real cohort data", synthetic: "Simulated data", upload: "Uploaded data" };
+export const KIND = { real: "Real cohort data", synthetic: "Simulated data", upload: "Uploaded data", mixed: "Mixed data" };
 export const stamp = (kind) => h("span", { class: `stamp ${kind}` }, KIND[kind] || kind);
 export const stateStamp = (state) => h("span", { class: `stamp state-${state}` }, { queued: "Queued", running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled" }[state] || state);
 

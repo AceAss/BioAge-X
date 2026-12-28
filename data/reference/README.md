@@ -26,4 +26,14 @@ What BioAge-X does with the table:
 
 PhenoAge needs no file: its published formula (Levine et al. 2018, *Aging* 10:573-591) is built in and is applied to the nine blood
 biomarkers as published. Note that PhenoAge takes chronological age as an input, so its agreement with age is partly built in, and
-that it was trained to predict mortality risk, not to predict age. GrimAge and DunedinPACE are not implemented.
+that it was trained to predict mortality risk, not to predict age. For that reason BioAge-X shows it as a reference formula and does
+not rank it against the trained models.
+
+**Add the tables before you build a GEO series.** When `bioage fetch geo_gse40279` builds the data set it also reads the CpGs of every
+valid table found in this folder and stores them in a separate block that only the clocks use; otherwise a clock can be left with a
+handful of its sites and refused for partial coverage (on the real series, 7 of 353 Horvath and 4 of 71 Hannum probes survived in
+version 2.0). No model is trained on that block, because a clock chose its CpGs using age labels, and the model matrix is the same
+with or without the tables. If you add a table afterwards, run `bioage fetch geo_gse40279` again: the downloaded file is reused and
+only the parsing is repeated. A clock that was fitted on the series you score it on (Hannum on GSE40279) is flagged in-sample and is
+not ranked; the Horvath clock is not ranked on that series either, because it may have been fitted on it (the 2013 paper does not
+settle this). GrimAge and DunedinPACE are not implemented.

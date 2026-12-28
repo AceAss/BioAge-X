@@ -50,6 +50,28 @@ STRUCTURE_JS = """() => {
   }
   return out;
 }"""
+# The report page: the model-comparison figure must not rank a formula that is not a prediction of age (PhenoAge takes age as an
+# input), that formula must appear in its own block, and a long run name must not squeeze the title against the details box.
+REPORT_JS = """() => {
+  const out = [];
+  const h3 = [...document.querySelectorAll('h3')].find((e) => /Reference formulas, not ranked/.test(e.textContent));
+  if (!h3) out.push('no "Reference formulas, not ranked" block');
+  else {
+    let e = h3.nextElementSibling;
+    while (e && !(e.matches('table') || e.querySelector('table'))) e = e.nextElementSibling;
+    if (!e || !/PhenoAge/i.test(e.textContent)) out.push('PhenoAge is missing from the reference-formula table');
+  }
+  const fig = [...document.querySelectorAll('figure')].find((f) => f.textContent.includes('Figure 1. '));
+  if (!fig) out.push('Figure 1 not found');
+  else if (/PhenoAge/i.test(fig.textContent)) out.push('PhenoAge appears in Figure 1 or its table');
+  const head = document.querySelector('.sheet-head');
+  if (head && head.children.length > 1 && innerWidth > 800) {
+    const t = head.children[0].getBoundingClientRect().width, l = head.children[1].getBoundingClientRect().width;
+    if (l > 310) out.push(`the details box is ${Math.round(l)}px wide (limit 300)`);
+    if (t < 0.45 * head.getBoundingClientRect().width) out.push(`the title column is only ${Math.round(t)}px of ${Math.round(head.getBoundingClientRect().width)}px`);
+  }
+  return out;
+}"""
 FOCUS_JS = """() => {
   const e = document.activeElement;
   if (!e || e === document.body) return null;
@@ -74,8 +96,8 @@ def start_server():
     return server, thread, f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
 
 
-def prepare(base: str) -> dict:
-    """Create the data and runs the pages need, through the public API. Returns the run ids by role."""
+def prepare(base: str) -> tuple:
+    """Create the data and runs the pages need, through the public API. Returns the run ids by role and the dataset ids."""
     import requests
 
     from bioage.data.synthetic import simulate_clinical
@@ -112,7 +134,8 @@ def prepare(base: str) -> dict:
     leaky = upload("leaky upload (simulated)", simulate_clinical(n=120, seed=2), leaky=True)
 
     ids = {}
-    ids["report"] = call("POST", "/api/runs", json={"dataset_id": train, "config": FAST, "label": "smoke: validation"})["run_id"]
+    long_name = "smoke: validation of a simulated clinical cohort with a deliberately long run name that wraps over several lines"
+    ids["report"] = call("POST", "/api/runs", json={"dataset_id": train, "config": FAST, "label": long_name})["run_id"]
     ids["blocked"] = call("POST", "/api/runs", json={"dataset_id": leaky, "config": FAST, "label": "smoke: blocked"})["run_id"]
     ids["external"] = call("POST", "/api/runs", json={"dataset_id": train, "kind": "external", "test_dataset_id": second,
                                                       "model": "ridge", "label": "smoke: external"})["run_id"]
@@ -120,7 +143,7 @@ def prepare(base: str) -> dict:
     expected = {"report": "completed", "blocked": "failed", "external": "completed"}
     if states != expected:
         raise SystemExit(f"unexpected run states {states}, expected {expected}")
-    return ids
+    return ids, {"train": train, "second": second, "leaky": leaky}
 
 
 def main() -> int:
@@ -146,7 +169,7 @@ def main() -> int:
     server, thread, base = start_server()
     problems, checked = [], 0
     try:
-        ids = prepare(base)
+        ids, dataset_ids = prepare(base)
         pages = [("runs", "/#/runs"), ("report", f"/#/runs/{ids['report']}"), ("blocked", f"/#/runs/{ids['blocked']}"),
                  ("external", f"/#/runs/{ids['external']}"), ("datasets", "/#/datasets"), ("predict", f"/#/predict/{ids['report']}"),
                  ("methods", "/#/methods")]
@@ -185,6 +208,22 @@ def main() -> int:
                                 problems.append(f"{tag} {name}: the simulated-data stamp is missing")
                             for finding in page.evaluate(STRUCTURE_JS):
                                 problems.append(f"{tag} {name}: {finding}")
+                            if name == "report":
+                                for finding in page.evaluate(REPORT_JS):
+                                    problems.append(f"{tag} {name}: {finding}")
+                            if name == "runs":  # a simulated cohort tested on an uploaded one: the form must say what the stamp will be
+                                page.select_option("#x-train", dataset_ids["train"])
+                                page.select_option("#x-test", dataset_ids["second"])
+                                if "Mixed data" not in page.inner_text("form:has(#x-train)"):
+                                    problems.append(f"{tag} {name}: no 'Mixed data' hint when the two cohorts differ in kind")
+                                page.select_option("#x-train", dataset_ids["second"])
+                                page.select_option("#x-test", dataset_ids["leaky"])
+                                if "Mixed data" in page.inner_text("form:has(#x-train)"):
+                                    problems.append(f"{tag} {name}: the hint stayed after both cohorts became the same kind")
+                                page.select_option("#x-train", dataset_ids["train"])
+                                page.select_option("#x-test", dataset_ids["second"])
+                                if "Mixed data" not in page.locator("tr", has_text="smoke: external").first.inner_text():
+                                    problems.append(f"{tag} {name}: the list does not stamp an external run on two kinds of cohort as mixed")
                             page.evaluate("document.activeElement && document.activeElement.blur()")
                             for _ in range(6):  # the first keyboard stops must show where the focus is
                                 page.keyboard.press("Tab")

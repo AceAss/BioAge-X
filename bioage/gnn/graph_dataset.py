@@ -7,7 +7,7 @@ Converts BiologicalInteractionGraph and biomarker data into PyTorch / PyG tensor
 - Train / Val / Test boolean masks
 """
 
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional
 import numpy as np
 import torch
 

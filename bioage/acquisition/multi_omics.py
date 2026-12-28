@@ -4,10 +4,8 @@ Merges distinct single-modality datasets (DNA methylation, transcriptomics,
 clinical metadata) across shared sample IDs with explicit overlap auditing.
 """
 
-from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, Any, Tuple
 import pandas as pd
-import numpy as np
 
 from bioage.utils.logger import get_logger
 
