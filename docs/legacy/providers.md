@@ -1,5 +1,5 @@
 > **Legacy document (BioAge-X 1.0).** It describes an optional layer that is still in the code (`bioage/acquisition`, `bioage/integrations`,
-> `bioage/gnn`, `bioage/ai`) but is not part of the validated 2.0 workflow. Its live-network and GPU paths have not been run in this release,
+> `bioage/gnn`, `bioage/ai`) but is not part of the validated workflow. Its live-network and GPU paths have not been run in versions 2.0 or 2.1,
 > and the statements below are the original authors' claims, not verified results. Start from [`../README.md`](../README.md) instead.
 >
 > **Changed in 2.0.** The old web layer and its `/api/v1/...` routes were removed. The connectors for SRA, ENA, ArrayExpress, BioStudies,
@@ -8,6 +8,9 @@
 > below must not be relied on. `GEO` downloads the series matrix from NCBI and `GenericURL` downloads the URL it is given (neither
 > has been run against a real server here). When a download fails, `GEO` returns `FAILED` and `GenericURL` raises an error; neither
 > substitutes data. To analyse a real cohort use `bioage fetch` (NHANES, GEO) or `bioage import` (your own file).
+>
+> **Changed in 2.1.1.** The `GEO` search answers from its curated list of four series only. Up to 2.1.0 it also asked the live NCBI
+> service and listed what came back as studies with a made-up sample count and tissue.
 
 # Biological Data Repository Connectors: Capability Matrix & Provider Specification
 

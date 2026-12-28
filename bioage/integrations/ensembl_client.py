@@ -4,7 +4,7 @@ Resolves gene symbols, Ensembl Gene IDs (ENSG...), chromosomal coordinates,
 and biotypes with live caching, ambiguity detection, and deterministic local fallback.
 """
 
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any
 import time
 import httpx
 from datetime import datetime, timezone

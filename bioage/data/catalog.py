@@ -7,12 +7,12 @@ import re
 import shutil
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from bioage import paths
 from bioage.data import geo as geo_mod
 from bioage.data import nhanes as nhanes_mod
-from bioage.data.fetch import FileRecord, Progress, fetch_to_raw, validate_gzip
+from bioage.data.fetch import Progress, fetch_to_raw, validate_gzip
 from bioage.data.schema import KIND_REAL, KIND_SYNTHETIC, Dataset, Provenance
 from bioage.data.synthetic import simulate_clinical, simulate_methylation
 
@@ -161,18 +161,45 @@ def build_geo_dataset(
     rel = f"geo/{acc}/{acc}_series_matrix.txt.gz"
     rec = fetch_to_raw(geo_matrix_url(acc), rel, raw_root, validator=validate_gzip,
                        refresh=refresh, progress=progress)
+    from bioage.benchmarks import clocks as clock_mod  # imported here: the clocks module imports the data package
+
+    ref = clock_mod.reference_probe_ids()
     if progress:
         progress(f"Parsing {acc} (streaming)", 0.5)
-    sm = geo_mod.parse_series_matrix(Path(raw_root) / rel, top_variance=top_variance)
+
+    def _parse_progress(frac: float) -> None:
+        if progress:
+            progress(f"Parsing {acc}: {frac:.0%} of the file read", 0.5 + 0.45 * frac)
+
+    sm = geo_mod.parse_series_matrix(Path(raw_root) / rel, top_variance=top_variance,
+                                     reference_probes=ref["probes"] or None, progress=_parse_progress)
     X, y, meta, age_key = geo_mod.to_dataset_frames(sm)
+    ref_X = sm.reference.loc[X.index] if sm.reference is not None and sm.reference.shape[1] else None
+    n_found = sm.info["n_reference_probes_found"]
+    n_apart = sm.info["n_reference_probes_apart"]
     notes = [
         f"Age was read from the GEO sample characteristic '{age_key}'.",
-        f"Only the {sm.info['n_probes_kept']} highest-variance probes of {sm.info['n_probes_in_file']} were kept "
-        "(a label-free filter applied before modelling).",
+        f"The {sm.info['n_probes_kept']} highest-variance probes of {sm.info['n_probes_in_file']} were kept "
+        "(a label-free filter applied before modelling). These are the only probes a model is trained on.",
         "Beta values are used exactly as deposited in the series matrix; no further normalisation was applied.",
     ]
+    if ref["tables"]:
+        names = " and ".join(t["name"] for t in ref["tables"])
+        notes.append(f"{n_found} of the CpGs of the official {names} coefficient table(s) found in data/reference/ are in this "
+                     f"series; {n_apart} of them were not among the highest-variance probes and are stored in a separate block "
+                     "that only the clocks read. No model ever sees them: a clock chose its CpGs using age labels, often from the "
+                     "very samples evaluated here, so offering them to a model would leak information about those labels. "
+                     "The model matrix is the same with or without the tables.")
+    else:
+        notes.append("No official clock coefficient table was in data/reference/ when this dataset was built, so the clocks "
+                     "cannot be scored with full probe coverage. Add the tables and run `bioage fetch geo_gse40279` again; "
+                     "the downloaded file is reused and the model matrix does not change.")
+    for sk in ref["skipped"]:
+        notes.append(f"A clock table was not used ({sk['clock']}): {sk['reason']}")
     if acc == "GSE40279":
-        notes.append("The Hannum clock was trained on this cohort, so its accuracy here is in-sample and optimistic.")
+        notes.append("The Hannum clock was trained on this cohort, so its accuracy here is in-sample and optimistic. The "
+                     "Horvath clock's development data may include it as well (not confirmed from the paper's text), so "
+                     "its accuracy here may be optimistic too.")
     prov = Provenance(
         kind=KIND_REAL, source=f"NCBI GEO {acc}", accession=acc,
         url=f"https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={acc}",
@@ -188,7 +215,9 @@ def build_geo_dataset(
         X=X, y=y, meta=meta, modality="methylation", provenance=prov,
         feature_groups={"methylation": list(X.columns)},
         description=f"DNA methylation beta values from GEO series {acc}.",
-        extras={"series": sm.info},
+        extras={"series": sm.info,
+                "reference_probes": {"tables": ref["tables"], "n_found": n_found, "n_reference_only": n_apart}},
+        reference_X=ref_X,
     )
 
 

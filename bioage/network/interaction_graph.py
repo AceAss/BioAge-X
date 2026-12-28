@@ -7,7 +7,7 @@ and community clustering with full Cytoscape.js export support.
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Set, Tuple
+from typing import Dict, List, Optional, Any, Set
 import networkx as nx
 import pandas as pd
 from networkx.algorithms.community import greedy_modularity_communities

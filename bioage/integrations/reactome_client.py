@@ -4,7 +4,7 @@ Integrates live Reactome Content & Analysis Service ORA with persistent caching,
 FDR adjustment, and deterministic local Hallmark of Aging pathway fallback.
 """
 
-from typing import Dict, List, Optional, Any, Tuple
+from typing import List, Optional, Tuple
 import time
 import httpx
 from datetime import datetime, timezone

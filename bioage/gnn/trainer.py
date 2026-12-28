@@ -11,7 +11,6 @@ import torch.nn as nn
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 
 from bioage.gnn.graph_dataset import BioAgeGraphDataset
-from bioage.gnn.models import BioAgeGCN, BioAgeGraphSAGE, BioAgeGAT
 from bioage.utils.logger import get_logger
 
 logger = get_logger("bioage.gnn.trainer")

@@ -6,12 +6,12 @@ to eliminate redundant network requests and bandwidth consumption.
 
 import time
 import json
-import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, Optional, Any, Tuple
 from enum import Enum
 
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.acquisition.cache")
 
@@ -27,7 +27,7 @@ class AcquisitionCache:
     """Manages cache directory for biological repository metadata and files."""
 
     def __init__(self, cache_dir: Optional[Path] = None, default_ttl_hours: int = 48):
-        self.cache_dir = cache_dir or Path("data/cache/acquisition")
+        self.cache_dir = cache_dir or bioage_paths.cache_dir() / "acquisition"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.metadata_dir = self.cache_dir / "metadata"
         self.metadata_dir.mkdir(parents=True, exist_ok=True)

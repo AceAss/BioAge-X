@@ -12,8 +12,6 @@ NOT experimentally validated causal drivers or diagnostic criteria without indep
 
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Any
-import numpy as np
-import pandas as pd
 import re
 
 from bioage.pathways.database import PATHWAY_KNOWLEDGE_BASE

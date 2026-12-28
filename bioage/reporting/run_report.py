@@ -6,7 +6,6 @@ All dataset-derived strings are escaped; reports can therefore be generated for 
 
 from __future__ import annotations
 
-import html
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -18,28 +17,48 @@ from bioage.reporting.svgplots import esc, fnum
 
 _TOKENS = (Path(__file__).parent / "assets" / "tokens.css").read_text().split("@media (prefers-color-scheme: dark)")[0]
 
-KIND_LABEL = {"real": "Real cohort data", "synthetic": "Simulated data", "upload": "Uploaded data"}
+KIND_LABEL = {"real": "Real cohort data", "synthetic": "Simulated data", "upload": "Uploaded data",
+              "mixed": "Mixed data"}
 KIND_NOTE = {
     "synthetic": "These data are simulated. The numbers show that the software and the protocol work; they are not evidence about human ageing.",
     "upload": "These data were uploaded by the user and could not be independently verified by BioAge-X.",
+    "mixed": "One cohort is real and the other is simulated or uploaded. Treat the result as a software check, not as evidence about human ageing.",
 }
+
+
+def split_clocks(rep: Dict[str, Any]):
+    """Reference formulas that were scored, split into (ranked next to the trained models, shown apart, reason lookup).
+
+    A formula is shown apart when comparing its error with the trained models would be unfair: PhenoAge takes chronological
+    age as one of its inputs, and a clock that was fitted on the evaluated series is scored on its own training samples.
+    Reports written before version 2.1 carry no flag; PhenoAge is the only formula they could have scored.
+    """
+    shown = [c for c in rep.get("reference_clocks", []) if c.get("metrics")]
+
+    def ranked(c: Dict[str, Any]) -> bool:
+        return bool(c["rankable"]) if "rankable" in c else c.get("clock") != "phenoage"
+
+    def reason(c: Dict[str, Any]) -> str:
+        return c.get("not_ranked_because") or ("it takes chronological age as one of its inputs" if c.get("clock") == "phenoage" else "")
+
+    return [c for c in shown if ranked(c)], [c for c in shown if not ranked(c)], reason
 
 CSS = _TOKENS + sv.PLOT_CSS + """
 *{box-sizing:border-box}
 body{margin:0;background:var(--page);color:var(--ink);font:16px/1.6 var(--serif)}
 main{max-width:920px;margin:0 auto;padding:40px 24px 80px}
-h1{font-size:2rem;line-height:1.2;margin:0 0 .5rem;letter-spacing:-.01em}
+h1{font-size:2rem;line-height:1.2;margin:0 0 .5rem;letter-spacing:-.01em;overflow-wrap:anywhere}
 h2{font-size:1.35rem;margin:3rem 0 .75rem;padding-top:1rem;border-top:1px solid var(--rule)}
 h3{font:600 1rem var(--sans);margin:1.5rem 0 .4rem}
 p,li{max-width:70ch}
 .sans,table,figcaption,dl.figs,.label,.stamp,.note{font-family:var(--sans)}
-header.top{display:grid;grid-template-columns:1fr auto;gap:24px;align-items:start;margin-bottom:1.5rem}
+header.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,300px);gap:24px;align-items:start;margin-bottom:1.5rem}
 @media(max-width:700px){header.top{grid-template-columns:1fr}}
-.label{border:1px solid var(--rule-2);padding:10px 14px;font-size:12.5px;min-width:270px;background:var(--sheet)}
+.label{border:1px solid var(--rule-2);padding:10px 14px;font-size:12.5px;min-width:0;background:var(--sheet)}
 .label dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:3px 14px}
 .label dt{color:var(--ink-3)} .label dd{margin:0;overflow-wrap:anywhere}
 .stamp{display:inline-block;font-size:12.5px;font-weight:600;border:1.5px solid var(--ink-2);color:var(--ink-2);padding:1px 8px;border-radius:2px}
-.stamp-synthetic{border-color:var(--warn-line);color:var(--warn-ink);background:var(--warn-wash)}
+.stamp-synthetic,.stamp-mixed{border-color:var(--warn-line);color:var(--warn-ink);background:var(--warn-wash)}
 .stamp-upload{border-color:var(--rule-2)}
 .note{border-left:3px solid var(--warn-line);background:var(--warn-wash);color:var(--warn-ink);padding:8px 12px;font-size:14px;max-width:70ch;margin:1rem 0}
 .note.bad{border-color:var(--bad);background:var(--bad-wash);color:var(--bad)}
@@ -183,7 +202,7 @@ def _validation_html(rep: Dict[str, Any], explanation: Optional[Dict[str, Any]],
     rows = [{"label": rep["models"][m]["label"], "value": rep["models"][m]["metrics"]["mae"]["mean"],
              "lo": (rep["models"][m]["metrics"]["mae"].get("ci95") or [None, None])[0], "hi": (rep["models"][m]["metrics"]["mae"].get("ci95") or [None, None])[1],
              "kind": "best" if m == best else "model"} for m in trained]
-    clocks = [c for c in rep.get("reference_clocks", []) if c.get("metrics")]
+    clocks, apart, why = split_clocks(rep)
     for c in clocks:
         ci = (c.get("ci95") or {}).get("mae")
         rows.append({"label": c["name"], "value": c["metrics"]["mae"], "lo": ci[0] if ci else None, "hi": ci[1] if ci else None, "kind": "clock"})
@@ -201,7 +220,14 @@ def _validation_html(rep: Dict[str, Any], explanation: Optional[Dict[str, Any]],
     cap = ("Mean absolute error of each method, in years of age. Dots are repeat-averaged out-of-fold results and whiskers are 95% bootstrap intervals over "
            "samples." + (" Orange rows are published formulas applied as they are; nothing was trained on this data for them." if clocks else ""))
     out.append(figure(1, sv.forest(rows, baseline=base), cap, twin))
-    for c in clocks:
+    if apart:
+        out.append("<h3>Reference formulas, not ranked</h3>")
+        out.append('<p class="sans" style="font-size:13.5px;color:var(--ink-2)">These published formulas were computed on the same samples. '
+                   "They are kept out of the comparison above because it would not be fair to the trained models.</p>")
+        out.append(table(["Formula", "MAE (years)", "r with age", "Why it is not ranked"],
+                         [[c["name"], fnum(c["metrics"]["mae"], 2), fnum(c["metrics"]["pearson_r"], 3), why(c)[:1].upper() + why(c)[1:] + "."] for c in apart],
+                         numeric=(1, 2)))
+    for c in clocks + apart:
         for cv in c.get("caveats", []):
             out.append(f'<p class="sans" style="font-size:13.5px;color:var(--ink-2)"><b>{esc(c["name"])}:</b> {esc(cv)}</p>')
     for c in rep.get("reference_clocks", []):
@@ -293,11 +319,11 @@ def _validation_html(rep: Dict[str, Any], explanation: Optional[Dict[str, Any]],
             rows_s.append([lab] + [fnum(stress[m]["conditions"][cnd], 2) for m in stress])
         rows_s.insert(0, ["Clean test data"] + [fnum(stress[m]["clean_mae"], 2) for m in stress])
         out.append("<h3>Noise and missing data</h3>" + table(["Condition (MAE, years)"] + [rep["models"][m]["label"] for m in stress], rows_s, numeric=tuple(range(1, len(stress) + 1))))
-        out.append(f'<p class="sans" style="font-size:13.5px;color:var(--ink-2)">Noise is added to test samples only, in standard deviations of each feature. Removed values are filled with the training median.</p>')
+        out.append('<p class="sans" style="font-size:13.5px;color:var(--ink-2)">Noise is added to test samples only, in standard deviations of each feature. Removed values are filled with the training median.</p>')
     if abl and abl.get("skipped"):
         out.append(f'<h3>What happens without each feature?</h3><p class="sans" style="font-size:13.5px;color:var(--ink-2)">{esc(abl["skipped"])}</p>')
     if abl and abl.get("rows"):
-        out.append(f"<h3>What happens without each feature?</h3>" + table(["Removed", "Type", "Change in MAE (years) [95% CI]"],
+        out.append("<h3>What happens without each feature?</h3>" + table(["Removed", "Type", "Change in MAE (years) [95% CI]"],
                    [[r["name"], r["kind"], f"{r['delta_mae']:+.2f} [{r['ci95'][0]:+.2f}, {r['ci95'][1]:+.2f}]"] for r in abl["rows"][:12]], numeric=(2,)))
         out.append(f'<p class="sans" style="font-size:13.5px;color:var(--ink-2)">{esc(abl["note"])}</p>')
 
@@ -385,9 +411,13 @@ def render_markdown(report: Dict[str, Any]) -> str:
         mt = report["models"][m]["metrics"]
         lines.append(f"| {report['models'][m]['label']} | {_ci(mt['mae'])} | {fnum(mt['rmse']['mean'], 2)} | {fnum(mt['r2']['mean'], 3)} | "
                      f"{mt['skill']['mean']:.1%} |" if mt["skill"]["mean"] is not None else f"| {report['models'][m]['label']} | {_ci(mt['mae'])} | n/a | n/a | n/a |")
-    for c in report.get("reference_clocks", []):
-        if c.get("metrics"):
-            lines.append(f"| {c['name']} (published formula) | {fnum(c['metrics']['mae'], 2)} | {fnum(c['metrics']['rmse'], 2)} | {fnum(c['metrics']['r2'], 3)} | n/a |")
+    ranked_clocks, apart_clocks, why = split_clocks(report)
+    for c in ranked_clocks:
+        lines.append(f"| {c['name']} (published formula) | {fnum(c['metrics']['mae'], 2)} | {fnum(c['metrics']['rmse'], 2)} | {fnum(c['metrics']['r2'], 3)} | n/a |")
     lines += ["", f"Best model: **{report['models'][report['best_model']]['label']}**. All figures are out-of-fold; bootstrap intervals describe the evaluation "
               "set only and are optimistic about retraining variance.", ""]
+    if apart_clocks:
+        lines += ["Reference formulas, not ranked against the trained models:", ""]
+        lines += [f"- {c['name']}: MAE {fnum(c['metrics']['mae'], 2)} years, r {fnum(c['metrics']['pearson_r'], 3)}. Not ranked because {why(c)}." for c in apart_clocks]
+        lines.append("")
     return "\n".join(lines) + "\n"

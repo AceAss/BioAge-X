@@ -2,7 +2,6 @@
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from bioage.preprocessing.methylation import MethylationPreprocessor
 from bioage.preprocessing.transcriptomics import TranscriptomicsPreprocessor

@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from bioage import paths
+from bioage.benchmarks import clocks as clocks_module
 from bioage.benchmarks.clocks import (
     CLOCKS, ClockCoefficientError, ClockUnavailable, CoefficientTable, PHENOAGE_REFERENCE, PHENOAGE_TABLE1,
     check_units, clock_status, convert_units, evaluate_clock, horvath_anti_trafo, horvath_trafo, phenoage,
@@ -231,7 +232,10 @@ def test_clock_status_detects_wrong_size_partial_and_no_overlap(tmp_path):
     part = _dataset_from(beta.drop(columns=ids[:3]), np.full(len(beta), 50.0))
     none = _dataset_from(beta[beta.columns[71:]], np.full(len(beta), 50.0))
     clin = simulate_clinical(n=40)
-    st = lambda ds: {r["id"]: r["state"] for r in clock_status(ds)}["hannum2013"]
+
+    def st(ds):
+        return {r["id"]: r["state"] for r in clock_status(ds)}["hannum2013"]
+
     assert st(full) == "ready" and st(part) == "partial" and st(none) == "no_overlap" and st(clin) == "not_applicable"
 
 
@@ -308,3 +312,118 @@ def test_no_embedded_methylation_coefficients():
     src = open(clocks.__file__).read()
     assert "cg09809672" not in src and "cg16867657" not in src
     assert CLOCKS["horvath2013"].expected_n == 353 and CLOCKS["hannum2013"].expected_n == 71
+
+
+# ------------------------------------------------------------------------------ which formulas are ranked
+def test_phenoage_is_flagged_as_taking_age_and_is_not_ranked():
+    res = evaluate_clock("phenoage", simulate_clinical(n=300))
+    assert res["uses_age_as_input"] is True and res["rankable"] is False
+    assert "chronological age" in res["not_ranked_because"]
+    assert any("one of its ten inputs" in c for c in res["caveats"])
+
+
+def test_phenoage_error_against_age_depends_on_the_age_it_is_given():
+    """Why PhenoAge is not ranked: give it the wrong ages and its apparent accuracy collapses."""
+    ds = simulate_clinical(n=400, seed=5)
+    frame = ds.X.copy()
+    frame["chronological_age"] = ds.y.to_numpy()
+    truth = ds.y.to_numpy()
+    honest = float(np.mean(np.abs(phenoage(frame)["phenoage"].to_numpy() - truth)))
+    wrong = frame.assign(chronological_age=np.random.default_rng(0).permutation(truth))
+    shuffled = float(np.mean(np.abs(phenoage(wrong)["phenoage"].to_numpy() - truth)))
+    assert shuffled > 1.5 * honest
+
+
+def test_a_clock_fitted_on_the_evaluated_series_is_not_ranked_but_other_series_are():
+    _install_clock_file("hannum2013", 71, 30.0)
+    ids, beta = _planted_methylation_dataset()
+    table = CoefficientTable.from_csv(paths.reference_dir() / CLOCKS["hannum2013"].coefficient_file, name="h", expected_n=71)
+    age = predict_dnam(table, beta).predicted_age.to_numpy()
+    own = evaluate_clock("hannum2013", _dataset_from(beta, age, ds_id="geo_gse40279"))
+    other = evaluate_clock("hannum2013", _dataset_from(beta, age, ds_id="some_other_series"))
+    assert own["fitted_on_this_dataset"] is True and own["rankable"] is False and "fitted on this series" in own["not_ranked_because"]
+    assert any("in-sample" in c for c in own["caveats"])
+    assert other["fitted_on_this_dataset"] is False and other["rankable"] is True and other["not_ranked_because"] == ""
+    assert own["uses_age_as_input"] is False                    # a methylation clock never receives age
+
+
+def test_horvath_is_not_ranked_on_the_series_it_may_have_been_fitted_on():
+    """The 2013 paper's training data include a large whole-blood study that it cites to the group that deposited GSE40279.
+    The paper's text does not give the accession, so the overlap is not confirmed: the clock is reported as possibly in-sample
+    and left out of the ranking, and no one is told that it was certainly in-sample."""
+    _install_clock_file("horvath2013", 353, -0.5)
+    path = paths.reference_dir() / CLOCKS["horvath2013"].coefficient_file
+    table = CoefficientTable.from_csv(path, name="h", expected_n=353)
+    table.weights[:] = table.weights.to_numpy() * 0.01
+    pd.DataFrame({"CpGmarker": ["(Intercept)", *table.weights.index],
+                  "CoefficientTraining": [-0.5, *table.weights.to_numpy()]}).to_csv(path, index=False)
+    rng = np.random.default_rng(5)
+    scale = np.linspace(0.0, 2.0, 60)[:, None]
+    beta = pd.DataFrame(rng.uniform(0.0, 1.0, (60, 353)) * scale, columns=table.weights.index, index=[f"S{i}" for i in range(60)])
+    age = horvath_anti_trafo(-0.5 + beta.to_numpy() @ table.weights.to_numpy())
+    own = evaluate_clock("horvath2013", _dataset_from(beta, age, ds_id="geo_gse40279"))
+    other = evaluate_clock("horvath2013", _dataset_from(beta, age, ds_id="some_other_series"))
+    assert own["possibly_fitted_on_this_dataset"] is True and own["fitted_on_this_dataset"] is False
+    assert own["rankable"] is False and "may have been fitted" in own["not_ranked_because"] and "not confirmed" in own["not_ranked_because"]
+    assert any("may have been fitted on this series" in c for c in own["caveats"])
+    assert other["possibly_fitted_on_this_dataset"] is False and other["rankable"] is True and other["not_ranked_because"] == ""
+    assert "does not give the accession" in CLOCKS["horvath2013"].trained_on                  # what the spec says it knows
+    assert CLOCKS["hannum2013"].possibly_fitted_on_datasets == () and CLOCKS["hannum2013"].fitted_on_datasets == ("geo_gse40279",)
+
+
+def test_clocks_read_the_reference_block_as_well_as_the_model_matrix():
+    _install_clock_file("hannum2013", 71, 30.0)
+    ids, beta = _planted_methylation_dataset()
+    table = CoefficientTable.from_csv(paths.reference_dir() / CLOCKS["hannum2013"].coefficient_file, name="h", expected_n=71)
+    age = predict_dnam(table, beta).predicted_age.to_numpy()
+    model_cols = ids[:30] + list(beta.columns[71:])
+    split = Dataset(id="planted", name="planted", X=beta[model_cols], y=pd.Series(age, index=beta.index),
+                    meta=pd.DataFrame(index=beta.index), modality="methylation",
+                    provenance=Provenance(kind=KIND_SYNTHETIC, source="test"), reference_X=beta[ids[30:]])
+    assert not set(ids[30:]) & set(split.X.columns) and split.n_reference_features == 41
+    assert {r["id"]: r["state"] for r in clock_status(split)}["hannum2013"] == "ready"
+    res = evaluate_clock("hannum2013", split)
+    assert res["status"] == "complete" and res["n_probes_present"] == 71
+    assert res["metrics"]["mae"] == pytest.approx(0.0, abs=1e-6)
+    bare = _dataset_from(beta[model_cols], age)                                  # the same samples without the block
+    assert {r["id"]: r["state"] for r in clock_status(bare)}["hannum2013"] == "partial"
+    with pytest.raises(ClockUnavailable, match="missing"):
+        evaluate_clock("hannum2013", bare)
+
+
+def test_the_reference_block_never_reaches_a_model_and_changes_no_model_result():
+    """Version 2.1.0 put the clock CpGs into the model matrix. A block that is almost a copy of age shows what that allows."""
+    from bioage.evaluation.protocol import ValidationConfig, run_validation
+    _install_clock_file("hannum2013", 71, 30.0)
+    ids = [f"cg{100000 + i:08d}" for i in range(71)]
+    base = simulate_methylation(n=90, p=60, n_informative=8, seed=1)
+    rng = np.random.default_rng(12)
+    z = ((base.y - base.y.mean()) / base.y.std()).to_numpy()
+    block = pd.DataFrame(rng.uniform(0.2, 0.8, (base.n_samples, 71)), index=base.X.index, columns=ids)
+    block[ids[0]] = 0.5 + 0.1 * z + rng.normal(0, 0.005, base.n_samples)           # a CpG that a model would love
+    with_block = Dataset(id=base.id, name=base.name, X=base.X, y=base.y, meta=base.meta, modality=base.modality,
+                         provenance=base.provenance, reference_X=block)
+    cfg = ValidationConfig(models=["ridge"], n_repeats=1, n_bootstrap=0)
+    a = run_validation(with_block, cfg)
+    b = run_validation(base, cfg)
+    assert set(a.oof.columns) - set(b.oof.columns) and all("hannum2013" in c for c in set(a.oof.columns) - set(b.oof.columns))
+    pd.testing.assert_frame_equal(a.oof[list(b.oof.columns)], b.oof)               # not one model prediction differs
+    assert a.report["models"]["ridge"]["metrics"] == b.report["models"]["ridge"]["metrics"]
+    assert a.report["dataset"]["n_features"] == b.report["dataset"]["n_features"] == 60
+    assert a.report["dataset"]["n_reference_features"] == 71 and "n_reference_features" not in b.report["dataset"]
+    clocks_a = {c["clock"]: c for c in a.report["reference_clocks"]}
+    clocks_b = {c["clock"]: c for c in b.report["reference_clocks"]}
+    assert clocks_a["hannum2013"]["status"] == "complete" and clocks_a["hannum2013"]["metrics"]["mae"] > 0   # scored, from the block
+    assert "metrics" not in clocks_b["hannum2013"] and clocks_b["hannum2013"]["state"] == "no_overlap"        # cannot run without it
+
+
+def test_reference_probe_ids_reads_only_valid_official_tables_and_never_raises():
+    nothing = clocks_module.reference_probe_ids()
+    assert nothing == {"probes": set(), "tables": [], "skipped": []}
+    _install_clock_file("hannum2013", 71, 30.0)
+    bad = paths.reference_dir() / CLOCKS["horvath2013"].coefficient_file          # 40 weights where 353 are expected
+    _write_table(bad, 40)
+    got = clocks_module.reference_probe_ids()
+    assert len(got["probes"]) == 71 and [t["clock"] for t in got["tables"]] == ["hannum2013"]
+    assert len(got["tables"][0]["sha256"]) == 64 and got["tables"][0]["n_probes"] == 71
+    assert [s["clock"] for s in got["skipped"]] == ["horvath2013"] and "expected 353" in got["skipped"][0]["reason"]

@@ -7,7 +7,7 @@ import time
 import random
 import threading
 from functools import wraps
-from typing import Callable, Any, Optional, Dict, Tuple
+from typing import Callable, Any, Optional, Tuple
 from bioage.utils.logger import get_logger
 
 logger = get_logger("bioage.integrations.rate_limit")

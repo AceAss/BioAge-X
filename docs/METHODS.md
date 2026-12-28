@@ -114,6 +114,14 @@ For the best model, ages are shuffled across samples and the **entire** protocol
 is printed next to it. A leak-free pipeline on shuffled labels falls back to the baseline (null skill near zero or negative); a
 pipeline that still beats the baseline on shuffled ages has a leak.
 
+The shuffles are independent, so they run in parallel (`permutation_workers`, or `bioage run --workers N`; the default is up to 8
+processes). The result does not depend on the number of workers: every shuffled label vector is drawn up front from one generator
+(`seed + 7`), shuffle `b` always uses the splits seeded `seed + 500 + b`, and the results are collected in order, so one worker and
+eight workers give the same numbers. Inside a worker each model is fitted with `n_jobs=1`, so the processes do not compete for
+the same CPUs. The permutation test is the slowest step by construction: it refits the best model `folds x permutation_runs` times
+(1,000 fits for 200 shuffles and 5 folds) where the cross-validation itself needs `folds x repeats` fits per model. Version 2.0 ran the shuffles one
+after another, and the real GEO validation (656 samples, 20,000 probes, 200 shuffles) took 3.9 hours on 16 CPUs.
+
 ## 11. Stress tests, ablation, importance
 
 * **Stress** (optional): the trained pipeline is applied to held-out folds after adding Gaussian noise of 0.1, 0.25 and 0.5 training
@@ -125,7 +133,11 @@ pipeline that still beats the baseline on shuffled ages has a leak.
 * **Attributions** (`bioage/explainability/shap_engine.py`), in years of predicted age: exact Shapley values for linear models
   (`linear_exact`), TreeSHAP when the optional `shap` package is installed (`shap_tree`), and otherwise a Monte-Carlo permutation
   estimate (`sampling_shapley`) with a reported standard error. Every explanation carries its method name, and its attributions are
-  checked to add up to the prediction minus the base value. They are marginal attributions of the fitted model, not causal effects.
+  checked to add up to the prediction minus the base value, within a tolerance that depends on the method: 1e-8 years where the
+  arithmetic is exact or in double precision (`linear_exact`, `sampling_shapley`) and 1e-3 years for `shap_tree`, because the
+  `shap` package accumulates tree attributions in single precision (observed efficiency errors were 4.5e-7 years for scikit-learn
+  trees and 5.4e-5 years for XGBoost). The tolerance used is written into the explanation. They are marginal attributions of the
+  fitted model, not causal effects.
 
 ## 12. External validation
 
@@ -136,14 +148,43 @@ the first cohort's mean age, a warning when the second cohort's ages lie outside
 diagnostic**: the cross-validated AUC of a classifier that tries to tell the two cohorts apart (0.5 means indistinguishable) with
 the features whose standardised means differ most.
 
+The report turns two of those numbers into plain warnings, using conventional cut-offs that were not tuned on any data in this
+repository: an adversarial AUC of 0.70 or more ("the cohorts are easy to tell apart") and a standardised mean difference of 0.5
+or more in any feature, which is named with its sign. A warning says that the two cohorts differ, not why. Where the cause is
+documented, the report adds it: NHANES changed the instrument and laboratory for the standard biochemistry profile between the
+2015-2016 and 2017-2018 cycles, and CDC recommends adjusting for this for some analytes (among them albumin and alkaline
+phosphatase) when cycles are compared or combined. BioAge-X applies **no** such adjustment: the regression equations are CDC's
+to publish and none is embedded here. An external validation between the two cycles therefore carries the warning, and so does every
+NHANES table that pools them (as a note in its provenance).
+
+When one cohort is real and the other simulated or uploaded, the run is stamped **Mixed data**, never with the kind of the test
+cohort alone.
+
 ## 13. Reference clocks
 
 * **PhenoAge** (Levine et al., 2018) is built in with its published coefficients and is scored on clinical data that contain its nine
-  inputs. It also needs chronological age as an input, so some agreement with age is built in, and it was trained to predict mortality
-  risk rather than age.
+  inputs. It also takes chronological age as its tenth input (weight 0.0804 per year), so its agreement with age is partly built
+  in, and it was trained to predict mortality risk rather than age. For both reasons its error against age is **not an
+  out-of-sample prediction of age, and PhenoAge is not ranked** against the trained models: it appears in its own block,
+  "Reference formulas, not ranked", and is left out of the model-comparison figure. Its meaningful output is the acceleration
+  (the part of its estimate that age does not explain), not its distance from age. In the real NHANES 2017-2018 run reported in
+  [VALIDATION.md](VALIDATION.md) its mean absolute error was 6.3 years while the best trained model scored 11.3; that gap says
+  nothing about which is the better estimate of biological age.
 * **Horvath (2013) and Hannum (2013)** run only when you supply the authors' official coefficient table in `data/reference/`
   (see `data/reference/README.md`). BioAge-X refuses a table with the wrong number of probes, never rescales it, never imputes
-  missing probes, and records its SHA-256. Without the file the report says the clock was not scored.
+  missing probes, and records its SHA-256. Without the file the report says the clock was not scored. A clock that was fitted on
+  the series being evaluated is flagged as in-sample (the Hannum clock on GSE40279) and is not ranked either, and neither is a
+  clock that could not be scored on all of its probes. The Horvath clock is treated the same way on GSE40279 as a precaution: its
+  2013 paper trained it on 39 data sets, one of which is a large whole-blood study of healthy individuals cited to the group that
+  deposited GSE40279, but the paper's text does not give the accession number. Whether the two are the same series has not been
+  confirmed, so the report says that the clock "may have been fitted on this series (not confirmed)".
+* When a GEO methylation series is built, the CpGs of any official coefficient table found in `data/reference/` are read as well and
+  kept in a separate block that only the clocks use, so the variance filter cannot thin a clock to a handful of its sites (version
+  2.0 kept 7 of 353 Horvath and 4 of 71 Hannum probes on GSE40279 and therefore refused to score either). They are kept apart because
+  a clock chose its CpGs with age labels, in Hannum's case from the samples of GSE40279 themselves: a model that could choose among
+  them would be told in advance which sites carry the signal in the very samples it is tested on. Version 2.1.0 did add them to the
+  model matrix; 2.1.1 corrects that, and the model matrix is now the same with or without the tables. Tables added after a series
+  was built take effect when you run `bioage fetch geo_gse40279` again; the downloaded file is reused, only the parsing is repeated.
 * GrimAge and DunedinPACE are not implemented.
 
 An earlier version of this project shipped short, hand-typed "subsets" of the Horvath and Hannum clocks with invented weights. They

@@ -42,3 +42,13 @@ def raw_dir() -> Path:
 
 def reference_dir() -> Path:
     return data_dir() / "reference"
+
+
+def cache_dir() -> Path:
+    """Disposable caches of the optional online lookups and of the repository search layer."""
+    return data_dir() / "cache"
+
+
+def processed_dir() -> Path:
+    """Tables written by the repository import layer."""
+    return data_dir() / "processed"

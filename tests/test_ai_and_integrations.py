@@ -20,7 +20,7 @@ from bioage.integrations.string_client import STRINGClient
 from bioage.integrations.reactome_client import ReactomeClient
 from bioage.integrations.ensembl_client import EnsemblClient
 from bioage.integrations.ncbi_client import NCBIClient
-from bioage.ai.gemini_client import GeminiAssistantClient, GeminiInterpretation
+from bioage.ai.gemini_client import GeminiAssistantClient
 
 
 

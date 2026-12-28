@@ -1,7 +1,7 @@
 services:
   bioage:
     build: .
-    image: bioage-x:2.0.0
+    image: bioage-x:2.1.1
     ports:
       # Published on this machine only. BioAge-X has no authentication; put your own in front before exposing it.
       - "127.0.0.1:8000:8000"

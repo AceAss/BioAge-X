@@ -14,7 +14,12 @@ Illumina 450K cohorts such as GSE40279 contain ~470,000 probes. Holding the full
 table as float64 would need several gigabytes, so the parser is line-oriented
 and can keep only a probe whitelist or the K highest-variance probes
 (``top_variance``). Variance is label-free, so this pre-filter does not leak the
-target into later cross-validation.
+target into later cross-validation. ``reference_probes`` names a fixed list of probes (for
+example the CpGs of a published clock) that are read as well but returned in a separate
+block, ``SeriesMatrix.reference``. They are never part of the matrix a model is trained on:
+a published clock chose its CpGs with age labels, often from the very samples evaluated
+here, so offering them to a model would let information about those labels into its
+candidate features. The model matrix is therefore the same whatever list is given.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -43,8 +48,10 @@ class GeoParseError(ValueError):
 @dataclass
 class SeriesMatrix:
     samples: pd.DataFrame
-    matrix: pd.DataFrame  # samples x probes
+    matrix: pd.DataFrame  # samples x probes: what a model may be trained on
     info: Dict[str, Any] = field(default_factory=dict)
+    # samples x probes: the requested reference probes that are not in ``matrix``; only reference formulas read them
+    reference: Optional[pd.DataFrame] = None
 
 
 def _open_text(path: Path | str):
@@ -52,6 +59,22 @@ def _open_text(path: Path | str):
     if path.suffix == ".gz":
         return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", errors="replace", newline="")
     return open(path, "rt", encoding="utf-8", errors="replace", newline="")
+
+
+def _file_fraction(fh, size: int) -> Optional[float]:
+    """How far through the file a text handle has read, from the position of the underlying binary file.
+
+    For ``.gz`` files this is the position in the *compressed* file, which is what the download size refers to. Returns
+    None when the position cannot be read; progress reporting must never be able to break a parse.
+    """
+    if size <= 0:
+        return None
+    try:
+        buf = fh.buffer
+        raw = getattr(buf, "fileobj", None) or buf
+        return max(0.0, min(0.999, raw.tell() / size))
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def _unquote(token: str) -> str:
@@ -121,8 +144,13 @@ def parse_series_matrix(
     top_variance: Optional[int] = None,
     max_missing_fraction: float = 0.10,
     dtype: Any = np.float32,
+    reference_probes: Optional[Iterable[str]] = None,
+    progress: Optional[Callable[[float], None]] = None,
 ) -> SeriesMatrix:
     """Parse a GEO series matrix (optionally gzip-compressed).
+
+    Line endings may be LF, CRLF, CR or a mixture, and blank lines are ignored, so a file gives the same result whichever
+    platform saved or converted it.
 
     Parameters
     ----------
@@ -131,10 +159,22 @@ def parse_series_matrix(
     top_variance:
         Keep only the K probes with the largest (NaN-aware) variance across samples among
         those whose missing fraction is at most ``max_missing_fraction``.
+    reference_probes:
+        With ``top_variance``: probe identifiers that are read as well, whatever their variance or missingness (a probe
+        with no value at all is skipped), and returned in ``SeriesMatrix.reference`` unless the variance filter kept them
+        anyway. They take no part in the variance selection, so ``matrix`` is identical with and without this list. It is
+        typically the CpGs of a published clock, which the variance filter would otherwise thin out.
+    progress:
+        Called with the fraction of the file read, roughly every two thousand probes.
     """
     if probes is not None and top_variance is not None:
         raise ValueError("Use either `probes` or `top_variance`, not both.")
+    if reference_probes is not None and top_variance is None:
+        raise ValueError("`reference_probes` is only meaningful together with `top_variance`.")
     whitelist: Optional[Set[str]] = set(probes) if probes is not None else None
+    forced: Set[str] = {str(x) for x in reference_probes} if reference_probes is not None else set()
+    forced_items: List[Tuple[float, int, str, np.ndarray]] = []
+    file_size = Path(path).stat().st_size if progress is not None and Path(path).exists() else 0
 
     series: Dict[str, List[str]] = {}
     sample_rows: Dict[str, List[List[str]]] = {}
@@ -148,7 +188,7 @@ def parse_series_matrix(
 
     with _open_text(path) as fh:
         for raw in fh:
-            if not raw.strip():
+            if raw.isspace():  # a blank line; also what is left of a CR CR LF ending after the line is split
                 continue
             if not in_table:
                 if raw.startswith(TABLE_BEGIN):
@@ -176,17 +216,27 @@ def parse_series_matrix(
                 continue
             probe = _unquote(raw[:tab])
             n_seen += 1
+            if progress is not None and n_seen % 2000 == 0:
+                frac = _file_fraction(fh, file_size)
+                if frac is not None:
+                    progress(frac)
             if whitelist is not None and probe not in whitelist:
                 continue
             values = _parse_values(raw[tab + 1:], len(header) - 1)
             if top_variance is not None:
                 miss = float(np.isnan(values).mean())
+                stored = None
+                if probe in forced and miss < 1.0:
+                    # Read for the reference formulas only. The probe still competes for a place in the model matrix
+                    # exactly like every other probe, so the selection below does not depend on this list.
+                    stored = values.astype(dtype)
+                    forced_items.append((0.0, n_seen, probe, stored))
                 if miss > max_missing_fraction:
                     continue
                 var = float(np.nanvar(values)) if miss < 1.0 else float("nan")
                 if not np.isfinite(var):
                     continue
-                item = (var, n_seen, probe, values.astype(dtype))
+                item = (var, n_seen, probe, stored if stored is not None else values.astype(dtype))
                 if len(heap) < top_variance:
                     heapq.heappush(heap, item)
                 elif var > heap[0][0]:
@@ -200,12 +250,20 @@ def parse_series_matrix(
     if not saw_end:
         raise GeoParseError("Series matrix is truncated: '!series_matrix_table_end' not found.")
 
-    if top_variance is not None:
-        heap.sort(key=lambda t: t[1])  # restore file order for determinism
-        kept_ids = [h[2] for h in heap]
-        kept_rows = [h[3] for h in heap]
-
     sample_ids = header[1:]
+    reference: Optional[pd.DataFrame] = None
+    n_reference_apart = 0
+    if top_variance is not None:
+        selected = sorted(heap, key=lambda t: t[1])  # file order, so the result is deterministic
+        kept_ids = [h[2] for h in selected]
+        kept_rows = [h[3] for h in selected]
+        if forced:
+            in_matrix = set(kept_ids)
+            apart = sorted((f for f in forced_items if f[2] not in in_matrix), key=lambda t: t[1])
+            n_reference_apart = len(apart)
+            rmat = np.vstack([f[3] for f in apart]) if apart else np.empty((0, len(sample_ids)), dtype=dtype)
+            reference = pd.DataFrame(rmat.T, index=sample_ids, columns=[f[2] for f in apart])
+
     mat = np.vstack(kept_rows) if kept_rows else np.empty((0, len(sample_ids)), dtype=dtype)
     matrix = pd.DataFrame(mat.T, index=sample_ids, columns=kept_ids)
 
@@ -232,12 +290,17 @@ def parse_series_matrix(
         "n_samples": n,
         "n_probes_in_file": n_seen,
         "n_probes_kept": len(kept_ids),
+        "n_reference_probes_requested": len(forced),
+        "n_reference_probes_found": len(forced_items),
+        "n_reference_probes_apart": n_reference_apart,
         "prefilter": (
-            f"top {top_variance} probes by variance (labels not used)" if top_variance is not None
+            (f"top {top_variance} probes by variance (labels not used)"
+             + (f"; {n_reference_apart} further reference probes kept apart from the model matrix" if forced else ""))
+            if top_variance is not None
             else ("probe whitelist" if whitelist is not None else "none")
         ),
     }
-    return SeriesMatrix(samples=samples, matrix=matrix, info=info)
+    return SeriesMatrix(samples=samples, matrix=matrix, info=info, reference=reference)
 
 
 # ----------------------------------------------------------------- metadata

@@ -6,7 +6,6 @@ computes missingness, duplicate rates, and detects metadata columns like chronol
 
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple, Any
-import numpy as np
 import pandas as pd
 
 from bioage.utils.logger import get_logger

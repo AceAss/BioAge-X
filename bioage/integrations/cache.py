@@ -13,10 +13,9 @@ from typing import Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.integrations.cache")
-
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache" / "integrations"
 
 
 class PersistentBiologicalCache:
@@ -27,7 +26,7 @@ class PersistentBiologicalCache:
         Initializes cache directory.
         default_ttl_seconds: 7 days by default for biological annotations.
         """
-        self.cache_dir = cache_dir or DEFAULT_CACHE_DIR
+        self.cache_dir = cache_dir or bioage_paths.cache_dir() / "integrations"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.default_ttl = default_ttl_seconds
         self._stats = {"hits": 0, "misses": 0, "writes": 0}

@@ -45,6 +45,10 @@ GENE_ANNOTATIONS = {
 
 OTHER = "other features"
 
+# Largest |sum(attributions) + base - prediction|, in years, that counts as "adds up". See Explanation.efficiency_tolerance.
+EXACT_EFFICIENCY_TOLERANCE = 1e-8
+TREE_SHAP_EFFICIENCY_TOLERANCE = 1e-3
+
 
 @dataclass
 class Explanation:
@@ -61,8 +65,25 @@ class Explanation:
 
     @property
     def efficiency_error(self) -> float:
-        """max |sum(attributions) + base - prediction| over rows: zero up to floating point for every method."""
+        """max |sum(attributions) + base - prediction| over rows, in years.
+
+        Zero up to double-precision rounding for ``linear_exact`` and ``sampling_shapley``. ``shap_tree`` runs in float32 inside
+        the shap library, so its sum matches the model output only to float32 rounding; see ``efficiency_tolerance``.
+        """
         return float(np.max(np.abs(self.values.sum(axis=1) + self.base_value - self.predictions)))
+
+    @property
+    def efficiency_tolerance(self) -> float:
+        """The largest efficiency error, in years, that counts as correct for this method.
+
+        1e-8 where the arithmetic is double precision. For TreeSHAP 1e-3 years (about nine hours), roughly twenty times the
+        largest error seen so far (5.4e-5 years, XGBoost with shap 0.54 on Windows) and far below anything that matters for an age.
+        """
+        return TREE_SHAP_EFFICIENCY_TOLERANCE if self.method == "shap_tree" else EXACT_EFFICIENCY_TOLERANCE
+
+    @property
+    def is_efficient(self) -> bool:
+        return self.efficiency_error <= self.efficiency_tolerance
 
     def global_importance(self, top_k: int = 20) -> List[Dict[str, Any]]:
         mean_abs = np.abs(self.values).mean(axis=0)
@@ -100,6 +121,7 @@ class Explanation:
     def to_dict(self, top_k: int = 20, local_rows: int = 5) -> Dict[str, Any]:
         return {"method": self.method, "exact": self.exact, "base_value": float(self.base_value),
                 "n_rows": int(self.values.shape[0]), "max_efficiency_error": self.efficiency_error,
+                "efficiency_tolerance": self.efficiency_tolerance,
                 "notes": self.notes, "global": self.global_importance(top_k),
                 "local": [self.local(i) for i in range(min(local_rows, self.values.shape[0]))]}
 

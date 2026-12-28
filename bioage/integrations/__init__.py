@@ -41,6 +41,7 @@ __all__ = [
     "DatasetProvider",
     "PersistentBiologicalCache",
     "get_integration_cache",
+    "get_biological_cache",
     "RateLimiter",
     "retry_with_backoff",
     "BiologicalProvenanceTracker",

@@ -19,7 +19,7 @@ Conventions used throughout BioAge-X
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Mapping, Sequence, Tuple
 
 import numpy as np
 from scipy import stats as sps

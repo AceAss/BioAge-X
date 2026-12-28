@@ -13,7 +13,7 @@ import shutil
 import zipfile
 import tarfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from bioage.utils.logger import get_logger
 

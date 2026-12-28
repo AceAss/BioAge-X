@@ -11,7 +11,6 @@ import pytest
 from sklearn.base import clone
 from sklearn.linear_model import RidgeCV
 from sklearn.model_selection import KFold, cross_val_predict
-from sklearn.pipeline import Pipeline
 
 from bioage.data.schema import KIND_SYNTHETIC, Dataset, Provenance
 from bioage.data.synthetic import simulate_clinical, simulate_methylation
@@ -307,11 +306,66 @@ class TestBehaviour:
         with pytest.raises(RunCancelled):
             run_validation(clinical, ValidationConfig(models=["ridge"]), should_stop=stop)
 
+    @pytest.mark.parametrize("model", ["ridge", "random_forest"])
+    def test_the_permutation_null_does_not_depend_on_the_number_of_worker_processes(self, clinical, model):
+        """The shuffles are drawn before any work starts and every permutation is seeded alone, so 1 process and 2 agree exactly."""
+        cfg = dict(models=[model], n_repeats=1, n_splits=3, n_bootstrap=0, permutation_runs=4, reference_clocks=False, seed=2)
+        one = run_validation(clinical, ValidationConfig(**cfg, permutation_workers=1)).report["permutation"]
+        two = run_validation(clinical, ValidationConfig(**cfg, permutation_workers=2)).report["permutation"]
+        assert one == two and one["n_permutations"] == 4
+
+    def test_the_permutation_null_respects_groups_in_parallel(self, clinical):
+        n = 2 * (len(clinical.y) // 2)
+        idx = [f"r{i}" for i in range(n)]                      # the labels _ds() gives the rows, so the metadata lines up
+        groups = pd.DataFrame({"person": np.repeat(np.arange(n // 2), 2)}, index=idx)   # two samples per person
+        ds = _ds(clinical.X.iloc[:n], clinical.y.iloc[:n], meta=groups)
+        cfg = dict(models=["ridge"], n_repeats=1, n_splits=3, n_bootstrap=0, permutation_runs=3, reference_clocks=False,
+                   group_column="person")
+        one = run_validation(ds, ValidationConfig(**cfg, permutation_workers=1)).report["permutation"]
+        two = run_validation(ds, ValidationConfig(**cfg, permutation_workers=2)).report["permutation"]
+        assert one == two
+
+    def test_parallel_permutations_can_be_cancelled_and_report_progress(self, clinical):
+        seen, calls = [], {"n": 0}
+
+        def stop():
+            calls["n"] += 1
+            return calls["n"] > 12        # lets the cross-validation finish, then stops during the permutation stage
+        cfg = ValidationConfig(models=["ridge"], n_repeats=1, n_splits=3, n_bootstrap=0, permutation_runs=40,
+                               reference_clocks=False, permutation_workers=2)
+        with pytest.raises(RunCancelled):
+            run_validation(clinical, cfg, should_stop=stop, progress=lambda stage, frac, msg: seen.append((stage, frac)))
+        assert any(stage == "permutation" for stage, _ in seen)
+
+    def test_worker_count_is_validated_and_resolved(self):
+        from bioage.evaluation.protocol import resolve_permutation_workers
+        with pytest.raises(ValueError, match="permutation_workers"):
+            ValidationConfig(permutation_workers=0).validate()
+        with pytest.raises(ValueError, match="permutation_workers"):
+            ValidationConfig(permutation_workers=65).validate()
+        assert resolve_permutation_workers(1, 200) == 1
+        assert resolve_permutation_workers(16, 3) == 3            # never more processes than permutations
+        assert resolve_permutation_workers(None, 1) == 1
+        assert 1 <= resolve_permutation_workers(None, 200) <= 8   # automatic choice is capped
+
     def test_progress_is_monotone_and_ends_at_one(self, clinical):
         seen = []
         run_validation(clinical, ValidationConfig(models=["ridge"], n_repeats=1, n_bootstrap=0, reference_clocks=False),
                        progress=lambda stage, frac, msg: seen.append(frac))
         assert seen == sorted(seen) and seen[-1] == 1.0 and 0.0 <= seen[0] < 0.2
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_progress_stays_monotone_with_every_optional_stage(self, clinical, workers):
+        # Version 2.0 reported 99% at the end of the permutation test and then 50% to 80% during the ablation that follows it.
+        seen = []
+        cfg = ValidationConfig(models=["ridge"], n_repeats=1, n_splits=3, n_bootstrap=0, permutation_runs=3, permutation_workers=workers,
+                               stress=True, ablation=True, reference_clocks=False)
+        run_validation(clinical, cfg, progress=lambda stage, frac, msg: seen.append((stage, frac)))
+        fractions = [frac for _, frac in seen]
+        stages = [stage for stage, _ in seen]
+        assert "permutation" in stages and "ablation" in stages
+        assert fractions == sorted(fractions), seen
+        assert fractions[-1] == 1.0 and max(f for s, f in seen if s != "done") < 1.0
 
     def test_config_validation(self):
         for bad in ({"n_splits": 1}, {"n_repeats": 0}, {"conformal_alpha": 1.5}, {"prep_overrides": {"nonsense": 1}}):
@@ -371,6 +425,7 @@ class TestExternalValidation:
         assert lo <= out["metrics"]["mae"] <= hi
         assert out["shift"]["adversarial_auc"] < 0.65  # same generator: the cohorts should be indistinguishable
         assert any("simulated" in w for w in out["warnings"])
+        assert not any("easy to tell apart" in w or "Large difference" in w for w in out["warnings"])  # nothing to flag
 
     def test_a_shifted_cohort_is_detected(self):
         a = simulate_clinical(n=500, seed=1)
@@ -383,6 +438,30 @@ class TestExternalValidation:
         assert out["shift"]["adversarial_auc"] > 0.9
         assert out["shift"]["largest_standardised_mean_differences"][0]["feature"] in ("albumin_g_L", "creatinine_umol_L")
         assert any("bias" in w.lower() for w in out["warnings"])
+        assert any("easy to tell apart" in w for w in out["warnings"])
+        large = next(w for w in out["warnings"] if w.startswith("Large difference"))
+        assert "albumin_g_L" in large and "creatinine_umol_L" in large and "SD" in large
+        assert out["shift"]["thresholds"] == {"adversarial_auc": 0.70, "abs_smd": 0.5}
+
+    def test_shift_warnings_on_the_numbers_of_a_real_nhanes_cross_cycle_run(self):
+        """Audit regression: NHANES 2017-18 vs 2015-16 gave AUC 0.87 and albumin +0.78 SD, and the 2.0 report showed no warning."""
+        from bioage.evaluation.external import shift_warnings
+        got = shift_warnings({"adversarial_auc": 0.868, "largest_standardised_mean_differences": [
+            {"feature": "albumin_g_L", "smd": 0.78}, {"feature": "alp_U_L", "smd": -0.35}]})
+        assert len(got) == 2 and "0.87" in got[0] and "albumin_g_L (+0.78 SD)" in got[1] and "alp_U_L" not in got[1]
+
+    def test_shift_warning_thresholds_are_inclusive_and_quiet_below(self):
+        from bioage.evaluation.external import shift_warnings
+
+        def row(smd):
+            return [{"feature": "f", "smd": smd}]
+
+        assert shift_warnings({"adversarial_auc": 0.70, "largest_standardised_mean_differences": row(0.5)}) != []
+        assert len(shift_warnings({"adversarial_auc": 0.70, "largest_standardised_mean_differences": row(-0.5)})) == 2
+        assert shift_warnings({"adversarial_auc": 0.699, "largest_standardised_mean_differences": row(0.499)}) == []
+        assert shift_warnings({"adversarial_auc": None, "largest_standardised_mean_differences": []}) == []
+        many = [{"feature": f"f{i}", "smd": 1.0 + i} for i in range(5)]
+        assert "and 2 more" in shift_warnings({"adversarial_auc": 0.5, "largest_standardised_mean_differences": many})[0]
 
     def test_age_range_mismatch_and_modality_mismatch(self):
         a = simulate_clinical(n=500, seed=1)

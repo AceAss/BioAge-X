@@ -10,26 +10,18 @@ import os
 import time
 import pytest
 from unittest.mock import patch, MagicMock
-from pathlib import Path
 
 httpx = pytest.importorskip("httpx", reason="optional 'integrations' extra (httpx) is not installed")
 
-from bioage.integrations.base import (
-    KnowledgeStatus,
-    ProviderHealth,
-    ResolvedIdentifier,
-    InteractionEdge,
-    EnrichedPathway,
-    GeoDatasetMetadata,
-)
+from bioage.integrations.base import KnowledgeStatus, InteractionEdge, EnrichedPathway
 from bioage.integrations.cache import PersistentBiologicalCache
 from bioage.integrations.rate_limit import RateLimiter, retry_with_backoff
 from bioage.integrations.provenance import BiologicalProvenanceTracker
-from bioage.integrations.ensembl_client import EnsemblClient, LOCAL_ENSEMBL_FALLBACK
+from bioage.integrations.ensembl_client import EnsemblClient
 from bioage.integrations.string_client import STRINGClient
 from bioage.integrations.reactome_client import ReactomeClient
 from bioage.integrations.ncbi_client import NCBIClient
-from bioage.integrations.geo_client import GEOClient, CURATED_GEO_CATALOG
+from bioage.integrations.geo_client import GEOClient
 from bioage.integrations.resolver import UnifiedIdentifierResolver
 from bioage.network.interaction_graph import BiologicalInteractionGraph
 

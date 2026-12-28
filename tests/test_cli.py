@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 import pandas as pd
-import pytest
 
 from bioage import cli, runs
 from bioage.data.synthetic import simulate_clinical
@@ -106,3 +105,16 @@ def test_example_configs_are_valid_and_flags_override_them(capsys):
     cfg = runs.get_run(runs.list_runs()[0]["run_id"])["spec"]["config"]
     assert cfg["stress"] is True            # taken from the file
     assert cfg["permutation_runs"] == 3     # the flag wins over the file's 20
+
+
+def test_run_accepts_worker_and_group_flags(capsys):
+    assert run_cli(capsys, "fetch", "synthetic_clinical")[0] == 0
+    rc, out, _ = run_cli(capsys, "run", "synthetic_clinical", "--models", "ridge", "--permutations", "2", "--bootstrap", "0",
+                         "--repeats", "1", "--folds", "3", "--workers", "1")
+    assert rc == 0 and "Report:" in out
+    cfg = runs.get_run(runs.list_runs()[0]["run_id"])["spec"]["config"]
+    assert cfg["permutation_workers"] == 1
+    # a group column that does not exist is refused with a message, not a traceback
+    rc, _, err = run_cli(capsys, "run", "synthetic_clinical", "--models", "ridge", "--repeats", "1", "--folds", "3",
+                         "--group-column", "no_such_column")
+    assert rc != 0 and "no_such_column" in err

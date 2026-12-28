@@ -7,7 +7,7 @@ import time
 from typing import Dict, Any, Optional
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import ElasticNetCV, ElasticNet
+from sklearn.linear_model import ElasticNetCV
 
 from bioage.models.base import BaseBioAgeModel
 from bioage.utils.logger import get_logger

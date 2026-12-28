@@ -4,7 +4,6 @@ Supports downloading, extracting, validating, and ingesting datasets from any
 public HTTP/HTTPS/FTP URL, download manifest, or uploaded archive.
 """
 
-import os
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Callable
 import urllib.parse
@@ -27,6 +26,7 @@ from bioage.acquisition.validator import DatasetValidator
 from bioage.acquisition.normalizer import DatasetNormalizer
 from bioage.acquisition.provenance import DatasetProvenanceRecord
 from bioage.utils.logger import get_logger
+from bioage import paths as bioage_paths
 
 logger = get_logger("bioage.acquisition.providers.generic")
 
@@ -123,7 +123,7 @@ class GenericURLProvider(DatasetProvider):
         progress_callback: Optional[Callable[[int, int, float, str], None]] = None,
     ) -> DownloadResult:
         url = accession
-        dest_dir = target_dir or Path("data/raw/generic")
+        dest_dir = target_dir or bioage_paths.raw_dir() / "generic"
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         parsed = urllib.parse.urlparse(url)
@@ -178,7 +178,7 @@ class GenericURLProvider(DatasetProvider):
         options: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
         primary = download_result.downloaded_files[0]
-        norm_dir = Path("data/processed")
+        norm_dir = bioage_paths.processed_dir()
         norm_path = norm_dir / f"generic_{primary.stem}_normalized.csv"
 
         out_path, profile = DatasetNormalizer.normalize_tabular_file(

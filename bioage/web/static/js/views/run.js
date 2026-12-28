@@ -6,6 +6,7 @@ import { findingsTable, featureName, METHOD_NAMES } from "../shared.js";
 const NOTE = {
   synthetic: "The numbers show that the software and the protocol work. They are not evidence about human ageing.",
   upload: "BioAge-X cannot verify where these numbers came from.",
+  mixed: "One cohort is real and the other is simulated or uploaded. Treat the result as a software check, not as evidence about human ageing.",
 };
 const prose = (...k) => h("p", { class: "prose" }, k);
 const small = (...k) => h("p", { class: "small muted", style: "max-width:78ch" }, k);
@@ -119,13 +120,21 @@ async function drawValidation(root, run, rep) {
   root.append(h("h2", { id: "accuracy" }, "Accuracy"));
   const trained = Object.keys(rep.models).filter((m) => m !== "mean").sort((x, y) => rep.models[x].metrics.mae.mean - rep.models[y].metrics.mae.mean);
   const rows = trained.map((m) => { const mt = rep.models[m].metrics; return { label: rep.models[m].label, value: mt.mae.mean, lo: mt.mae.ci95?.[0], hi: mt.mae.ci95?.[1], kind: m === best ? "best" : "model", tip: [`RMSE ${fmt.num(mt.rmse.mean, 2)}, R² ${fmt.num(mt.r2.mean, 3)}`, `Skill ${mt.skill.mean != null ? fmt.pct(mt.skill.mean, 1) : "n/a"}`] }; });
-  const clocks = (rep.reference_clocks || []).filter((c) => c.metrics);
+  // A formula whose error would be unfair to compare with the trained models is shown apart. PhenoAge takes age as an input;
+  // reports from before 2.1 carry no flag, and PhenoAge was the only formula they could have scored.
+  const scored = (rep.reference_clocks || []).filter((c) => c.metrics);
+  const isRanked = (c) => (c.rankable !== undefined ? !!c.rankable : c.clock !== "phenoage");
+  const whyApart = (c) => c.not_ranked_because || (c.clock === "phenoage" ? "it takes chronological age as one of its inputs" : "");
+  const clocks = scored.filter(isRanked), apart = scored.filter((c) => !isRanked(c));
   for (const c of clocks) rows.push({ label: c.name, value: c.metrics.mae, lo: c.ci95?.mae?.[0], hi: c.ci95?.mae?.[1], kind: "clock", tip: ["Published formula, nothing was trained on this data"] });
   const trows = [...trained, "mean"].map((m) => { const mt = rep.models[m].metrics; return [rep.models[m].label, fmt.ci(mt.mae), fmt.num(mt.rmse.mean, 2), fmt.num(mt.r2.mean, 3), fmt.num(mt.pearson_r.mean, 3), mt.skill.mean != null ? fmt.pct(mt.skill.mean, 1) : "n/a", fmt.num(mt.calibration_slope.mean, 2), fmt.num(rep.models[m].fit_seconds_mean, 2)]; });
   for (const c of clocks) trows.push([`${c.name} (published formula)`, fmt.num(c.metrics.mae, 2), fmt.num(c.metrics.rmse, 2), fmt.num(c.metrics.r2, 3), fmt.num(c.metrics.pearson_r, 3), "n/a", fmt.num(c.metrics.calibration_slope, 2), "n/a"]);
   root.append(figure(n++, forest(rows, base), `Mean absolute error of each method, in years of age. Dots are repeat-averaged out-of-fold results and whiskers are 95% bootstrap intervals over samples.${clocks.length ? " Orange rows are published formulas applied as they are; nothing was trained on this data for them." : ""}`,
     table(["Method", "MAE [95% CI]", "RMSE", "R²", "r", "Skill", "Slope", "Fit (s)"], trows, { numeric: [1, 2, 3, 4, 5, 6, 7], bestRow: 0 })));
-  for (const c of clocks) for (const cv of c.caveats || []) root.append(small(b(`${c.name}: `), cv));
+  if (apart.length) root.append(h("h3", null, "Reference formulas, not ranked"),
+    small("These published formulas were computed on the same samples. They are kept out of the comparison above because it would not be fair to the trained models."),
+    table(["Formula", "MAE (years)", "r with age", "Why it is not ranked"], apart.map((c) => [c.name, fmt.num(c.metrics.mae, 2), fmt.num(c.metrics.pearson_r, 3), `${cap(whyApart(c))}.`]), { numeric: [1, 2] }));
+  for (const c of [...clocks, ...apart]) for (const cv of c.caveats || []) root.append(small(b(`${c.name}: `), cv));
   for (const c of (rep.reference_clocks || []).filter((x) => x.skipped)) root.append(small(b(`${c.name || c.clock}: `), `not run. ${c.skipped} ${c.action || ""}`));
 
   const binsTable = table(["Age band (years)", "Samples", "MAE", "Mean error (bias)"], bm.binned_errors.map((x) => [`${fmt.num(x.lo, 0)} to ${fmt.num(x.hi, 0)}`, x.n, fmt.num(x.mae, 2), fmt.num(x.bias, 2)]), { numeric: [1, 2, 3] });

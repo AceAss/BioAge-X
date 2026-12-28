@@ -261,7 +261,9 @@ async def dataset_upload(request: Request):
     if up is None or not hasattr(up, "read"):
         raise ApiError(400, "no_file", "Choose a CSV file to upload.")
     data = await up.read(MAX_BYTES + 1)
-    f = lambda k: (str(form.get(k)).strip() or None) if form.get(k) is not None else None
+
+    def f(k):
+        return (str(form.get(k)).strip() or None) if form.get(k) is not None else None
 
     def build():
         ds = dataset_from_csv(data, name=f("name") or "", age_column=f("age_column") or "age", id_column=f("id_column"), sex_column=f("sex_column"),

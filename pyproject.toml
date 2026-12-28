@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bioage-x"
-version = "2.0.0"
+version = "2.1.1"
 description = "A reproducible workbench for validating biological-age models on real or simulated data."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -64,3 +64,14 @@ pythonpath = ["."]
 [tool.ruff]
 line-length = 140
 target-version = "py310"
+
+[tool.ruff.lint]
+# ruff's default rule set, written out so that a newer ruff cannot widen it unnoticed. Run: ruff check .
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# These modules call pytest.importorskip() before importing code that needs an optional extra (httpx, torch).
+"tests/test_acquisition.py" = ["E402"]
+"tests/test_ai_and_integrations.py" = ["E402"]
+"tests/test_gnn.py" = ["E402"]
+"tests/test_integrations.py" = ["E402"]

@@ -10,6 +10,13 @@ export async function render(root, ctx) {
   let runs = runRes.runs, alive = true, stopPoll = null;
   const kindOf = (id) => datasets.find((d) => d.id === id)?.kind;
   const nameOf = (id) => datasets.find((d) => d.id === id)?.name || id;
+  // What a run was done on: the report's own record once it exists; before that, the kinds of the data sets it was started with
+  // (an external run on a real and a simulated cohort is "mixed", never just the kind of the test cohort).
+  const runKind = (r) => {
+    const ids = r.spec.kind === "external" ? [r.spec.dataset_id, r.spec.test_dataset_id] : [r.spec.dataset_id];
+    const kinds = ids.map(kindOf);
+    return kinds.every((k) => k && k === kinds[0]) ? kinds[0] : kinds.every(Boolean) ? "mixed" : undefined;
+  };
   const modelLabel = (id) => modRes.models.find((m) => m.id === id)?.label || String(id || "").replace(/_/g, " ");
 
   const top = h("div"), formHost = h("div"), listHost = h("div");
@@ -124,6 +131,19 @@ export async function render(root, ctx) {
     train.addEventListener("change", () => { if (!picked) pickTest(); });
     test.addEventListener("change", () => { picked = true; });
     pickTest();
+    // Say before the run starts what the stamp on its report will be when the two cohorts are not of the same kind.
+    const kindHint = h("div", { style: "grid-column:1/-1", "aria-live": "polite" });
+    const syncKindHint = () => {
+      const tr = datasets.find((d) => d.id === train.value), te = datasets.find((d) => d.id === test.value);
+      kindHint.replaceChildren();
+      if (!tr || !te || tr.id === te.id) return;
+      const name = (k) => (KIND[k] || k).toLowerCase();
+      if (tr.kind !== te.kind) kindHint.append(note("warn", b("Mixed data. "), `The model is fitted on ${name(tr.kind)} and tested on ${name(te.kind)}. The report will be stamped "Mixed data": read it as a check that the software works, not as evidence about people.`));
+      else if (tr.kind === "synthetic") kindHint.append(note("warn", b("Simulated data. "), "Both cohorts are simulated. The report shows that the software and the protocol work; it is not evidence about human ageing."));
+    };
+    train.addEventListener("change", syncKindHint);
+    test.addEventListener("change", syncKindHint);
+    syncKindHint();
     const model = h("select", { id: "x-model" }, models.filter((m) => m.available).map((m) => h("option", { value: m.id, selected: m.id === "ridge" }, m.label)));
     const label = h("input", { type: "text", id: "x-label", maxlength: 120, placeholder: "Optional" }), msg = h("div", { role: "alert" });
     const go = h("button", { class: "btn primary", type: "submit" }, "Start external test");
@@ -138,6 +158,7 @@ export async function render(root, ctx) {
       h("label", { for: "x-test" }, "Then test it on", h("span", { class: "hint" }, "A different cohort. The model is not refitted or recalibrated on it.")), test,
       h("label", { for: "x-model" }, "Model"), model,
       h("label", { for: "x-label" }, "Name"), label,
+      kindHint,
       h("div", { style: "grid-column:1/-1" }, go));
     return h("div", null, h("h2", null, "Test on a second cohort"),
       h("p", { class: "prose" }, "Cross-validation inside one cohort says how well a model reproduces ages there. This is the stronger test: fit on one cohort and score a different one. Both must measure the same features."), form, msg);
@@ -162,7 +183,7 @@ export async function render(root, ctx) {
     live.clear();
     if (!runs.length) { listHost.replaceChildren(); return; }
     const rows = runs.map((r) => {
-      const ext = r.spec.kind === "external", kind = kindOf(ext ? r.spec.test_dataset_id : r.spec.dataset_id) || r.summary?.data_kind;
+      const ext = r.spec.kind === "external", kind = r.summary?.data_kind || runKind(r);
       const cancel = (r.state === "running" || r.state === "queued") ? h("button", { class: "btn link small", type: "button", onclick: async (e) => { e.target.disabled = true; try { await api(`/runs/${r.run_id}/cancel`, { method: "POST" }); toast("Cancelling after the current step."); } catch (err) { toast(err.message, "error"); } } }, "Cancel") : null;
       return h("tr", null,
         h("td", null, h("a", { href: `#/runs/${r.run_id}` }, r.spec.label || (ext ? `External test on ${nameOf(r.spec.test_dataset_id)}` : nameOf(r.spec.dataset_id))),

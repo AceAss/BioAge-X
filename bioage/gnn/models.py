@@ -7,7 +7,6 @@ Implements:
 Supports node-level age score regression and biomarker classification.
 """
 
-from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
