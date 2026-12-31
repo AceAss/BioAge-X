@@ -94,3 +94,38 @@ def test_methylation_shape_is_inferred_and_a_leaky_upload_is_blocked_by_the_audi
     leaky["age_in_days"] = leaky["age"] * 365.25
     audit = audit_dataset(dataset_from_csv(leaky.to_csv(index=False).encode(), name="leaky", id_column="sample"))
     assert not audit["ok"] and any(f["severity"] == "critical" for f in audit["findings"])
+
+
+def test_a_european_export_is_read_with_notes_about_every_change():
+    """Semicolons, decimal commas, a below-detection cell, unknown sex codes, a misspelt PhenoAge column and a wrong unit."""
+    rows = ["id;age;sex;Albumin_g_L;crp_mg_dL;creatinine_umol_L"]
+    for i in range(30):
+        crp = "<0,1" if i < 3 else f"0,{10 + i}"
+        rows.append(f"{i:04d};{30 + i};{'1' if i % 2 else 'F'};{4.0 + i / 100:.2f};{crp};0,9".replace(".", ","))
+    ds = dataset_from_csv("\n".join(rows).encode(), name="eu", id_column="id", sex_column="sex")
+    assert ds.X.index[0] == "0000" and ds.X["crp_mg_dL"].isna().sum() == 3 and ds.X["crp_mg_dL"].iloc[3] == 0.13
+    notes = "\n".join(ds.provenance.notes)
+    assert "decimal comma" in notes and "crp_mg_dL: 3, for example '<0,1'" in notes
+    assert "Albumin_g_L (expected albumin_g_L)" in notes and "creatinine_umol_L: median 0.9" in notes
+    assert "15 row(s) have a value in 'sex' that is not recognised" in notes and set(ds.meta["sex"]) == {"F", "unknown"}
+
+
+def test_blank_sample_ids_and_lost_phenoage_columns_are_reported():
+    rows = ["id,age,a,b,crp_mg_dL"] + [f"{'' if i == 3 else i},{30 + i},{i},{i % 7},high" for i in range(30)]
+    with pytest.raises(ValueError, match="no sample id"):
+        dataset_from_csv("\n".join(rows).encode(), name="t", id_column="id")
+    ds = dataset_from_csv("\n".join(rows).encode(), name="t")
+    assert list(ds.X.columns) == ["a", "b"]
+    assert any("['crp_mg_dL'] were ignored" in n for n in ds.provenance.notes)
+
+
+def test_identifiers_and_row_numbers_are_never_predictors():
+    """A file sorted by age would make a row number an excellent, meaningless predictor."""
+    rows = [",SEQN,row,age,a,b"] + [f"{i},{1000 + i},{i},{30 + i},{i % 5},{i % 7}" for i in range(30)]
+    ds = dataset_from_csv("\n".join(rows).encode(), name="t")
+    assert list(ds.X.columns) == ["a", "b"] and ds.X.index[0] == "1000"
+    notes = "\n".join(ds.provenance.notes)
+    assert "'SEQN' was used as the sample id" in notes and "['Unnamed: 0', 'row']" in notes
+    rows = ["id,age,a,b"] + [f"P{i // 2},{30 + i},{i % 5},{i % 7}" for i in range(30)]  # repeated ids cannot name rows
+    ds = dataset_from_csv("\n".join(rows).encode(), name="t")
+    assert list(ds.X.columns) == ["a", "b"] and ds.X.index[0] == "UPL-00000"

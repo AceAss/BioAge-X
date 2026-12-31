@@ -14,7 +14,9 @@ pytest.importorskip("multipart")
 import uvicorn  # noqa: E402
 
 from bioage import runs  # noqa: E402
+from bioage.data import catalog  # noqa: E402
 from bioage.data.synthetic import simulate_clinical  # noqa: E402
+from tests.helpers.fixtures import nhanes_dataset, serve_mortality  # noqa: E402
 
 FAST = {"n_repeats": 1, "n_splits": 3, "n_bootstrap": 0, "models": ["ridge"], "reference_clocks": False}
 
@@ -165,6 +167,13 @@ def test_upload_a_csv_and_get_clear_errors(api):
     assert r.status_code == 400 and r.json()["error"]["code"] == "no_file"
 
 
+def test_an_oversized_upload_is_refused_as_too_large(api, monkeypatch):
+    monkeypatch.setattr("bioage.web.app.MAX_BYTES", 4096)   # a file just over the limit passes the request-size check
+    r = api.post("/api/datasets/upload", files={"file": ("big.csv", b"x" * 4097, "text/csv")}, data={"name": "big"})
+    assert r.status_code == 413 and r.json()["error"]["code"] == "too_large", r.text
+    assert api.get("/api/datasets").json()["datasets"] == []
+
+
 # --------------------------------------------------------------------------------------------- runs
 def test_run_lifecycle_and_artifacts(api, done_run):
     rid = done_run
@@ -265,6 +274,33 @@ def test_predict_from_a_csv_file(api, done_run):
     assert len(r.json()["predictions"]) == 15 and "acceleration_residual" in r.json()["predictions"][0]
     r = api.post(f"/api/runs/{rid}/predict-csv", files={"file": ("new.csv", b"a,b\n1,2\n", "text/csv")})
     assert r.status_code == 400 and "Missing required" in r.json()["error"]["message"]
+    # a European export with ids, one blank age and a unit mistake: ids come back, only that row lacks an acceleration,
+    # and the impossible value is flagged
+    df = df.reset_index(drop=True)
+    df.insert(0, "SEQN", [f"{i:04d}" for i in range(len(df))])
+    df.loc[1, "age"] = None
+    df.loc[2, "albumin_g_L"] = 4.2  # g/dL where g/L is expected
+    body = df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
+    out = api.post(f"/api/runs/{rid}/predict-csv", files={"file": ("eu.csv", body, "text/csv")}).json()
+    p = out["predictions"]
+    assert out["id_column"] == "SEQN" and [x["id"] for x in p[:3]] == ["0000", "0001", "0002"]
+    assert p[1]["chronological_age"] is None and p[1]["acceleration_residual"] is None and p[0]["acceleration_residual"] is not None
+    assert [x["n_implausible_inputs"] for x in p[:3]] == [0, 0, 1] and all(x["plausible_prediction"] for x in p)
+    assert any("decimal comma" in w for w in out["warnings"]) and any("albumin_g_L = 4.2" in w for w in out["warnings"])
+    r = api.post(f"/api/runs/{rid}/predict-csv", files={"file": ("eu.csv", body, "text/csv")}, data={"id_column": "who"})
+    assert r.status_code == 400 and "No id column named 'who'" in r.json()["error"]["message"]
+
+
+def test_predict_from_rows_keeps_ids_and_ages_line_up_with_them(api, done_run):
+    rid = done_run
+    feats = api.get(f"/api/runs/{rid}/model").json()
+    med = {f: feats["training"]["feature_ranges"][f]["median"] for f in feats["feature_names"]}
+    out = api.post(f"/api/runs/{rid}/predict", {"rows": [{"id": "a", **med}, {"id": "b", **med}], "ages": [None, 52]}).json()
+    p = out["predictions"]
+    assert [x["id"] for x in p] == ["a", "b"] and p[0]["acceleration_raw"] is None and p[1]["acceleration_raw"] is not None
+    for ages in ([50], [50, "fifty"], [50, 500], "50"):
+        r = api.post(f"/api/runs/{rid}/predict", {"rows": [med, med], "ages": ages})
+        assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_ages", ages
 
 
 def test_external_validation_over_the_api(api):
@@ -318,3 +354,64 @@ def test_the_interface_is_served_and_every_module_and_api_call_it_uses_exists(ap
     assert len(called) >= 10, called
     for path in sorted(called):
         assert any(p.match("/api" + path) for p in patterns), f"the interface calls /api{path}, which the server does not define"
+
+
+# ---------------------------------------------------------------------------------------- follow-up
+def test_uploaded_follow_up_reaches_the_report_and_bad_requests_are_explained(api):
+    ds = simulate_clinical(n=400, seed=5)
+    df = ds.X.copy()
+    df.insert(0, "age", ds.y.to_numpy())
+    df["followed_months"] = ds.outcomes["time_months"].to_numpy()
+    df["died"] = ds.outcomes["event"].to_numpy().astype(int)
+    buf = df.to_csv(index=False).encode()
+    fields = {"name": "followed", "followup_column": "followed_months", "event_column": "died"}
+    r = api.post("/api/datasets/upload", files={"file": ("f.csv", buf, "text/csv")}, data=fields)
+    assert r.status_code == 201, r.text
+    d = r.json()["dataset"]
+    assert d["outcomes"]["n_events"] == int(ds.outcomes["event"].sum()) and d["outcomes"]["type"] == "user_follow_up"
+    assert d["n_features"] == 9 and d["mortality_linkable"] is False
+    half = api.post("/api/datasets/upload", files={"file": ("f.csv", buf, "text/csv")}, data={"name": "half", "followup_column": "followed_months"})
+    assert half.status_code == 400 and "both" in half.json()["error"]["message"]
+    rid = api.post("/api/runs", {"dataset_id": d["id"], "config": {**FAST, "outcome": "mortality"}}).json()["run_id"]
+    assert api.wait_run(rid)["state"] == "completed"
+    out = api.get(f"/api/runs/{rid}/report").json()["outcomes"]
+    assert out["status"] == "ok" and out["results"][0]["predictor"] == "ridge" and out["results"][0]["hr_per_sd"] > 0
+    refused = api.post(f"/api/datasets/{d['id']}/outcomes", {})
+    assert refused.status_code == 400 and refused.json()["error"]["code"] == "not_linkable"
+
+
+def test_outcome_runs_need_follow_up_and_unknown_models_are_refused(api):
+    ds_id = api.build("synthetic_methylation")
+    r = api.post("/api/runs", {"dataset_id": ds_id, "config": {**FAST, "outcome": "mortality"}})
+    assert r.status_code == 400 and "no follow-up" in r.json()["error"]["message"]
+    r = api.post("/api/runs", {"dataset_id": ds_id, "config": {**FAST, "models": ["no_such_model"]}})
+    assert r.status_code == 400 and "Unknown model" in r.json()["error"]["message"]
+    assert api.get("/api/runs").json()["runs"] == []
+
+
+def test_linking_mortality_to_an_nhanes_dataset_runs_as_a_job(api, tmp_path, local_http_server, monkeypatch):
+    www, url = local_http_server
+    monkeypatch.setenv("BIOAGE_MORTALITY_BASE_URL", url)
+    ds = nhanes_dataset(tmp_path)
+    catalog.save_dataset(ds)
+    listed = api.get("/api/datasets").json()["datasets"][0]
+    assert listed["mortality_linkable"] is True and listed["outcomes"] is None
+
+    def finish(job):
+        end = time.time() + 30
+        while job["state"] in ("queued", "running") and time.time() < end:
+            time.sleep(0.05)
+            job = api.get(f"/api/jobs/{job['job_id']}").json()
+        return job
+
+    missing = finish(api.post(f"/api/datasets/{ds.id}/outcomes", {}).json())  # the file is not on the server yet
+    assert missing["state"] == "failed" and str(tmp_path) not in missing["error"]
+    serve_mortality(www, ds)
+    r = api.post(f"/api/datasets/{ds.id}/outcomes")   # ``refresh`` is the only field, so no body is needed
+    assert r.status_code == 202, r.text
+    done = finish(r.json())
+    assert done["state"] == "completed" and done["dataset_id"] == ds.id, done
+    detail = api.get(f"/api/datasets/{ds.id}").json()
+    assert detail["outcomes"]["type"] == "linked_mortality" and detail["outcomes"]["n_events"] > 0
+    assert detail["fingerprint"] == ds.fingerprint()
+    assert api.post("/api/datasets/nothing-here/outcomes", {}).status_code == 404

@@ -1,6 +1,6 @@
 import { h, fmt, stamp, stateStamp, progress, toast, note, clear, append, KIND } from "../dom.js";
 import { api, poll } from "../api.js";
-import { findingsTable, waitForJob, datasetLabel, QUICK_CONFIG } from "../shared.js";
+import { findingsTable, waitForJob, datasetLabel, followUpText, QUICK_CONFIG } from "../shared.js";
 
 const b = (t) => h("b", null, t);
 
@@ -21,7 +21,14 @@ export async function render(root, ctx) {
 
   const top = h("div"), formHost = h("div"), listHost = h("div");
   root.append(h("h1", null, "Validation runs"),
-    h("p", { class: "lede" }, "A run tests how well each model predicts age in people it was not trained on, then writes a report you can check and print."), top, formHost, listHost);
+    h("p", { class: "lede" }, "A run tests how well each model predicts age in people it was not trained on, then writes a report you can check and print."), top, listHost, formHost);
+  // Once there are runs, results come first and the two forms follow; the buttons above the list lead to them.
+  const jump = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    el.querySelector("select, input")?.focus({ preventScroll: true });
+  };
 
   // ---------------------------------------------------------------------------------- first run
   async function quickStart(btn, status) {
@@ -70,8 +77,22 @@ export async function render(root, ctx) {
     const stress = h("input", { type: "checkbox", id: "f-stress" }), ablate = h("input", { type: "checkbox", id: "f-ablate" }), clocks = h("input", { type: "checkbox", id: "f-clocks", checked: cfg0.reference_clocks });
     const grp = h("input", { type: "checkbox", id: "f-group" });
     const grpLabel = h("label", { for: "f-group" }, grp, h("span", null, "Keep rows with the same group value together in each fold ", h("span", { class: "muted" }, "(the dataset has a group column)")));
-    const syncGroup = () => { const d = datasets.find((x) => x.id === sel.value), has = !!d?.meta_columns?.includes("group"); grpLabel.style.display = has ? "" : "none"; if (!has) grp.checked = false; else grp.checked = true; };
-    sel.addEventListener("change", () => { syncModels(); syncGroup(); auditHost.replaceChildren(); });
+    const syncGroup = () => { const d = datasets.find((x) => x.id === sel.value), has = !!d?.meta_columns?.includes("group"); grpLabel.style.display = has ? "" : "none"; grp.checked = has && d.kind !== "real"; };   // a public study's "group" is usually case or control, not a person
+    // Testing the age gap against death needs follow-up; offer to link it when the data set could have it.
+    const outcome = h("input", { type: "checkbox", id: "f-outcome" }), outcomeText = h("span");
+    const outcomeLabel = h("label", { for: "f-outcome" }, outcome, outcomeText), outcomeOffer = h("p", { class: "small muted", style: "margin:7px 0 0" });
+    const outcomeHead = h("div", { class: "lab" }, "Follow-up"), outcomeBody = h("div", { class: "checks col" }, outcomeLabel, outcomeOffer);
+    const syncOutcome = () => {
+      const d = datasets.find((x) => x.id === sel.value), has = !!d?.outcomes;
+      outcomeHead.style.display = outcomeBody.style.display = has || d?.mortality_linkable ? "" : "none";
+      outcomeLabel.style.display = has ? "" : "none"; outcomeOffer.style.display = has ? "none" : "";
+      outcome.checked = has;
+      outcomeText.replaceChildren(...(has ? ["Test whether the age gap predicts death ", h("span", { class: "muted" }, `(${followUpText(d.outcomes)})`)] : []));
+      outcomeOffer.replaceChildren(...(has ? [] : [h("a", { href: "#/datasets" }, "Link mortality follow-up"), " on the Datasets page to test whether the age gap predicts death."]));
+    };
+    const nested = h("input", { type: "checkbox", id: "f-nested", checked: cfg0.nested_selection });
+    const inner = num("f-inner", cfg0.inner_splits, 2, 10);
+    sel.addEventListener("change", () => { syncModels(); syncGroup(); syncOutcome(); auditHost.replaceChildren(); });
     const msg = h("div", { role: "alert" }), auditHost = h("div");
     const read = () => {
       const picked = checks.map((c) => c.querySelector("input")).filter((i) => i.checked).map((i) => i.value);
@@ -79,7 +100,8 @@ export async function render(root, ctx) {
       const n = (el, def) => { const v = parseFloat(el.value); return Number.isFinite(v) ? v : def; };
       return { dataset_id: sel.value, label: label.value.trim() || null, config: {
         models: picked, n_repeats: n(repeats, 3), n_splits: n(folds, 5), n_bootstrap: n(boot, 500), permutation_runs: n(perm, 0), seed: n(seed, 0), conformal_alpha: parseFloat(level.value),
-        stress: stress.checked, ablation: ablate.checked, reference_clocks: clocks.checked, group_column: grp.checked ? "group" : null } };
+        stress: stress.checked, ablation: ablate.checked, reference_clocks: clocks.checked, group_column: grp.checked ? "group" : null,
+        outcome: outcome.checked ? "mortality" : null, nested_selection: nested.checked, inner_splits: n(inner, 3) } };
     };
     const startBtn = h("button", { class: "btn primary", type: "submit" }, "Start validation");
     const auditBtn = h("button", { class: "btn", type: "button", onclick: async () => {
@@ -98,6 +120,7 @@ export async function render(root, ctx) {
     } },
       h("label", { for: "f-dataset" }, "Dataset", h("span", { class: "hint" }, "The people and measurements to test on.")), sel,
       h("div", { class: "lab" }, "Models", h("span", { class: "hint" }, "The mean-age baseline is always added for comparison.")), h("div", { class: "checks" }, checks),
+      outcomeHead, outcomeBody,
       h("label", { for: "f-repeats" }, "Repeats", h("span", { class: "hint" }, "How many times the whole procedure is repeated with different random splits.")), repeats,
       h("label", { for: "f-folds" }, "Folds", h("span", { class: "hint" }, "Each repeat splits the people into this many parts; every part is predicted by models that never saw it.")), folds,
       h("label", { for: "f-label" }, "Name", h("span", { class: "hint" }, "Shown on the report.")), label,
@@ -107,13 +130,15 @@ export async function render(root, ctx) {
           h("label", { for: "f-level" }, "Prediction interval", h("span", { class: "hint" }, "Share of unseen samples a single-person interval should cover.")), level,
           h("label", { for: "f-perm" }, "Permutation runs", h("span", { class: "hint" }, "Refits on shuffled ages to show what chance looks like. 0 skips it; 50 or more is useful.")), perm,
           h("label", { for: "f-seed" }, "Random seed", h("span", { class: "hint" }, "The same seed on the same data gives the same numbers.")), seed,
+          h("label", { for: "f-inner" }, "Inner folds", h("span", { class: "hint" }, "Used to choose the model again inside each training fold.")), inner,
           h("div", { class: "lab" }, "Extra checks"), h("div", { class: "checks col" },
+            h("label", { for: "f-nested" }, nested, h("span", null, "Estimate the error of choosing the best model (nested selection)")),
             h("label", { for: "f-stress" }, stress, h("span", null, "Test with added noise and missing values")),
             h("label", { for: "f-ablate" }, ablate, h("span", null, "Refit without each feature, one at a time (slower)")),
             h("label", { for: "f-clocks" }, clocks, h("span", null, "Compare with published clocks that apply to this data")), grpLabel)))),
       h("div", { class: "row", style: "grid-column:1/-1" }, startBtn, auditBtn));
-    syncModels(); syncGroup();
-    return h("div", null, h("h2", null, "New validation"), form, msg, auditHost);
+    syncModels(); syncGroup(); syncOutcome();
+    return h("div", { id: "new-validation" }, h("h2", null, "New validation"), form, msg, auditHost);
   }
 
   // ---------------------------------------------------------------------------------- external test
@@ -140,6 +165,7 @@ export async function render(root, ctx) {
       const name = (k) => (KIND[k] || k).toLowerCase();
       if (tr.kind !== te.kind) kindHint.append(note("warn", b("Mixed data. "), `The model is fitted on ${name(tr.kind)} and tested on ${name(te.kind)}. The report will be stamped "Mixed data": read it as a check that the software works, not as evidence about people.`));
       else if (tr.kind === "synthetic") kindHint.append(note("warn", b("Simulated data. "), "Both cohorts are simulated. The report shows that the software and the protocol work; it is not evidence about human ageing."));
+      if (te.outcomes) kindHint.append(h("p", { class: "small muted" }, `The second cohort has follow-up, so the report also tests the age gap against death (${followUpText(te.outcomes)}).`));
     };
     train.addEventListener("change", syncKindHint);
     test.addEventListener("change", syncKindHint);
@@ -160,7 +186,7 @@ export async function render(root, ctx) {
       h("label", { for: "x-label" }, "Name"), label,
       kindHint,
       h("div", { style: "grid-column:1/-1" }, go));
-    return h("div", null, h("h2", null, "Test on a second cohort"),
+    return h("div", { id: "second-cohort" }, h("h2", null, "Test on a second cohort"),
       h("p", { class: "prose" }, "Cross-validation inside one cohort says how well a model reproduces ages there. This is the stronger test: fit on one cohort and score a different one. Both must measure the same features."), form, msg);
   }
 
@@ -191,7 +217,10 @@ export async function render(root, ctx) {
         h("td", null, kind ? stamp(kind) : null), h("td", null, resultCell(r)),
         h("td", null, stateStamp(r.state), cancel ? h("div", null, cancel) : null), h("td", { class: "small muted", "data-label": "Started" }, fmt.when(r.created_at || r.spec.created_at)));
     });
-    listHost.replaceChildren(h("h2", null, "Runs"), h("div", { class: "tablewrap" }, h("table", { "aria-label": "Validation runs", class: "stack" },
+    const jumps = h("div", { class: "row", style: "margin-bottom:12px" },
+      datasets.length ? h("button", { class: "btn primary", type: "button", onclick: () => jump("new-validation") }, "New validation") : null,
+      datasets.length > 1 ? h("button", { class: "btn", type: "button", onclick: () => jump("second-cohort") }, "Test on a second cohort") : null);
+    listHost.replaceChildren(h("h2", null, "Runs"), jumps, h("div", { class: "tablewrap" }, h("table", { "aria-label": "Validation runs", class: "stack" },
       h("thead", null, h("tr", null, ["Run", "Data", "Result", "Status", "Started"].map((x) => h("th", null, x)))), h("tbody", null, rows))));
   }
 
@@ -201,6 +230,7 @@ export async function render(root, ctx) {
   }
   drawAll();
   formHost.append(buildForm(), buildExternal());
+  if (ctx.query?.dataset && runs.length) jump("new-validation");  // arrived from "Validate" on the Datasets page
 
   const active = () => runs.some((r) => r.state === "queued" || r.state === "running");
   const refresh = () => {

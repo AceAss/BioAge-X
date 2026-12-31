@@ -27,6 +27,7 @@ KIND_UPLOAD = "upload"
 VALID_KINDS = (KIND_REAL, KIND_SYNTHETIC, KIND_UPLOAD)
 
 TARGET_COLUMN = "chronological_age"
+OUTCOME_COLUMNS = ("time_months", "event", "cause")   # follow-up in months, 1 = died, cause of death code where known
 _FLOAT32_FEATURE_THRESHOLD = 5000  # wide matrices (methylation arrays) are stored as float32
 
 
@@ -67,6 +68,49 @@ def _canonical_features(X: pd.DataFrame) -> pd.DataFrame:
     return X.astype(dtype)
 
 
+def _canonical_outcomes(outcomes: pd.DataFrame, index: pd.Index) -> pd.DataFrame:
+    """One row per sample, in the order of ``index``, with NaN where follow-up is unknown."""
+    o = outcomes.copy()
+    o.index = o.index.astype(str)
+    if not o.index.is_unique:
+        raise ValueError("Follow-up rows must be unique per sample.")
+    if not o.index.isin(index).all():
+        raise ValueError("Follow-up refers to samples that are not in the dataset.")
+    missing = [c for c in OUTCOME_COLUMNS[:2] if c not in o.columns]
+    if missing:
+        raise ValueError(f"Follow-up needs the column(s) {missing}.")
+    if "cause" not in o.columns:
+        o["cause"] = np.nan
+    o = o.reindex(index)[list(OUTCOME_COLUMNS)].apply(pd.to_numeric, errors="coerce").astype(float)
+    time, event = o["time_months"].to_numpy(), o["event"].to_numpy()
+    if (np.isnan(time) != np.isnan(event)).any():
+        raise ValueError("Each sample needs both a follow-up time and an event indicator, or neither.")
+    known = ~np.isnan(time)
+    if not np.isfinite(time[known]).all() or (time[known] < 0).any():
+        raise ValueError("Follow-up times must be non-negative numbers.")
+    if not np.isin(event[known], (0.0, 1.0)).all():
+        raise ValueError("The event indicator must be 0 (censored) or 1 (died).")
+    o.index.name = None
+    return o
+
+
+def _swap_in(tmp: Path, final: Path) -> None:
+    """Move the directory ``tmp`` to ``final``. An existing copy is renamed aside first and deleted afterwards, so that if the
+    move fails (on Windows, while another process still has one of its files open) the old copy stays as it was."""
+    if not final.exists():
+        os.replace(tmp, final)
+        return
+    aside = Path(tempfile.mkdtemp(prefix=f".{final.name}.old.", dir=final.parent))
+    aside.rmdir()  # only the unused name is wanted
+    os.replace(final, aside)
+    try:
+        os.replace(tmp, final)
+    except OSError:
+        os.replace(aside, final)
+        raise
+    shutil.rmtree(aside, ignore_errors=True)
+
+
 @dataclass
 class Dataset:
     """Samples x features matrix with a chronological-age target."""
@@ -89,6 +133,10 @@ class Dataset:
     # those columns to a model would let information about the labels into its candidate features. Same samples as ``X``,
     # no column in common with it; not part of the fingerprint.
     reference_X: Optional[pd.DataFrame] = None
+    # Follow-up for time-to-event analysis (columns ``OUTCOME_COLUMNS``), indexed like ``X``, NaN where unknown. It is what a model is
+    # judged against, never an input to one, and it is not part of the fingerprint, so linking it later changes no earlier result.
+    outcomes: Optional[pd.DataFrame] = None
+    outcome_info: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.X = self.X.copy()
@@ -144,6 +192,9 @@ class Dataset:
             ref.index.name = None
             self.reference_X = _canonical_features(ref) if ref.shape[1] else None
 
+        if self.outcomes is not None:
+            self.outcomes = _canonical_outcomes(self.outcomes, self.X.index)
+
     # ------------------------------------------------------------------ views
     @property
     def n_samples(self) -> int:
@@ -157,6 +208,28 @@ class Dataset:
     def n_reference_features(self) -> int:
         """Columns that only reference formulas read (not counted in ``n_features``)."""
         return 0 if self.reference_X is None else int(self.reference_X.shape[1])
+
+    def outcome_summary(self) -> Optional[Dict[str, Any]]:
+        """Counts of the linked follow-up, or None when the dataset has none."""
+        if self.outcomes is None:
+            return None
+        known = self.outcomes.dropna(subset=["time_months", "event"])
+        years = known["time_months"].to_numpy(dtype=float) / 12.0
+        info = self.outcome_info
+        return {"type": info.get("type"), "description": info.get("description"), "n_with_follow_up": int(len(known)),
+                "n_events": int(known["event"].sum()),
+                # rounded half up here, once: Python and the browser round a tie such as 3.25 differently
+                "median_follow_up_years": float(np.floor(np.median(years) * 10 + 0.5 + 1e-9) / 10) if years.size else None,
+                "max_follow_up_years": float(years.max()) if years.size else None}
+
+    def outcomes_sha256(self) -> Optional[str]:
+        """SHA-256 of the follow-up table in sample order, so a report says exactly which outcomes it used."""
+        if self.outcomes is None:
+            return None
+        h = hashlib.sha256()
+        h.update("\x1f".join(self.X.index).encode())
+        h.update(np.ascontiguousarray(np.nan_to_num(self.outcomes.to_numpy(dtype=np.float64), nan=-1.0)).tobytes())
+        return h.hexdigest()
 
     def fingerprint(self) -> str:
         """SHA-256 over feature names, sample ids, values and target (order-sensitive)."""
@@ -202,6 +275,8 @@ class Dataset:
         }
         if self.n_reference_features:
             out["n_reference_features"] = self.n_reference_features
+        if self.outcomes is not None:
+            out["outcomes"] = self.outcome_summary()
         for col in ("sex",):
             if col in self.meta.columns:
                 vc = self.meta[col].astype("object").fillna("unknown").astype(str).value_counts()
@@ -226,6 +301,8 @@ class Dataset:
             meta = self.meta.copy()
             meta.insert(0, self.target, self.y.to_numpy())
             meta.to_csv(tmp / "meta.csv", index_label="sample_id")
+            if self.outcomes is not None:
+                self.outcomes.to_csv(tmp / "outcomes.csv", index_label="sample_id")
             (tmp / "axes.json").write_text(json.dumps({
                 "columns": list(self.X.columns),
                 "index": list(self.X.index),
@@ -242,11 +319,10 @@ class Dataset:
                 "feature_groups": self.feature_groups,
                 "feature_units": self.feature_units,
                 "extras": self.extras,
+                "outcome_info": self.outcome_info,
                 "summary": self.summary(),
             }, indent=2))
-            if final.exists():
-                shutil.rmtree(final)
-            os.replace(tmp, final)
+            _swap_in(tmp, final)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -269,6 +345,9 @@ class Dataset:
         # back bit-exact from X.npz (the fingerprint hashes only those), and the CSV is a readable copy of the metadata.
         meta = pd.read_csv(path / "meta.csv", index_col="sample_id", dtype={"sample_id": str})
         meta.index = meta.index.astype(str)
+        outcomes = None
+        if (path / "outcomes.csv").exists():
+            outcomes = pd.read_csv(path / "outcomes.csv", index_col="sample_id", dtype={"sample_id": str})
         target = info.get("target", TARGET_COLUMN)
         y_csv = meta.pop(target)
         y = pd.Series(y_exact, index=X.index) if y_exact is not None else y_csv
@@ -278,4 +357,5 @@ class Dataset:
             feature_groups=info.get("feature_groups", {}), feature_units=info.get("feature_units", {}),
             description=info.get("description", ""), extras=info.get("extras", {}),
             created_at=info.get("created_at", utc_now()), reference_X=reference_X,
+            outcomes=outcomes, outcome_info=info.get("outcome_info", {}),
         )

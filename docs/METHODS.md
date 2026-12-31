@@ -9,14 +9,14 @@ Given a table of measurements (blood biomarkers or CpG methylation) for people o
 predict age, estimates how well each would predict age in people it has not seen, and says how far that estimate can be trusted.
 
 "Biological age" here means *the model's predicted age*, and "age acceleration" means predicted age minus what is expected for that
-chronological age (section 7). Nothing in this software tests whether either predicts health outcomes. That needs outcome data
-(mortality, disease onset) which BioAge-X does not handle.
+chronological age (section 7). A model can predict age well and still say nothing about health. Where follow-up is available,
+section 14 tests whether the age gap is associated with death; disease onset and other outcomes are not handled.
 
 ## 2. Data
 
 One `Dataset` (`bioage/data/schema.py`) holds the feature matrix X (samples by features), the target y (age in years), sample
-metadata, the modality (`clinical` or `methylation`), named feature groups and units, and a provenance record (`real`, `synthetic`
-or `upload`; source; citation; checksums). `Dataset.fingerprint()` is a SHA-256 over feature names, sample ids, values and ages, so a
+metadata, the modality (`clinical` or `methylation`), named feature groups and units, optional follow-up (months from sampling and a
+death indicator, section 14), and a provenance record (`real`, `synthetic` or `upload`; source; citation; checksums). `Dataset.fingerprint()` is a SHA-256 over feature names, sample ids, values and ages, so a
 report can say exactly which table it was computed on. See [DATA.md](DATA.md).
 
 ## 3. Pre-flight audit
@@ -29,6 +29,8 @@ Before anything is fitted, `audit_dataset` (`bioage/evaluation/leakage.py`) look
 | `target_leakage` | critical or warning | critical: the target column is among the features, a feature is named like the target (such as `age` or `chronological_age`), or a feature correlates with age at \|r\| >= 0.999. Warning: another feature has "age" in its name |
 | `too_few_samples` | critical | fewer than `max(20, 4 x folds)` samples |
 | `missing_group_column` | critical | the chosen group column is not in the sample metadata |
+| `too_few_groups` | critical | the chosen group column has fewer different values than there are folds |
+| `unused_group_column` | warning | rows share a value of the `group` column, but the folds are not told to keep them together |
 | `small_sample` | warning | fewer than 100 samples |
 | `duplicate_samples` | warning | identical feature vectors under different sample ids (replicates should share a group) |
 | `narrow_age_range` | warning | ages span less than 20 years |
@@ -71,11 +73,24 @@ One step happens before splitting: when a methylation series is built from GEO, 
   distribution. With a `group_column`, `StratifiedGroupKFold` keeps every group (a person with repeated visits, a family) wholly in
   train or wholly in test. Two invariants are asserted on every split: each sample is tested exactly once per repeat, and train and
   test folds never overlap.
+* **Grouped rows** are not independent evidence. When rows share a group value, the bootstrap intervals draw whole groups, the
+  Wilcoxon test compares one mean difference per group, the permutation null moves whole groups' ages, and the mortality analysis
+  allows for the grouping (sections 8 to 14). A missing group value is its own group.
 * Each sample receives one out-of-fold prediction per repeat. Metrics are computed on the pooled predictions of a repeat, then
   averaged over repeats; the report also shows the spread across repeats.
 * The baseline predicts the mean age of each training fold.
 * Models are ranked by mean absolute error. The best model is chosen on the same predictions it is reported on, which makes its
-  figure slightly optimistic; the external validation in section 12 is the remedy.
+  figure slightly optimistic. Nested selection (below) measures how much; a second cohort (section 12) is the stronger check.
+
+### Nested selection
+
+With two or more models besides the baseline, and `nested_selection` on (the default), the choice of the best model is repeated
+inside every outer training fold: an inner cross-validation (`inner_splits` folds, default 3, groups kept whole) scores each
+candidate on that training fold alone, and the winner's prediction of the untouched outer fold is taken. The pooled predictions
+estimate the error of the whole procedure *pick the best model, then use it* (Varma and Simon, 2006). The outer predictions are
+reused rather than refitted, so the extra cost is `inner_splits` fits per candidate and fold. The report gives this error with its
+bootstrap interval, how often each model won, and the difference from the best model's error. Permutation, stress and ablation
+runs still use the best model. Nested selection is skipped, with a note, when some training fold holds fewer than two groups.
 
 ## 7. Metrics
 
@@ -90,8 +105,8 @@ compare across people or groups.
 
 ## 8. Uncertainty
 
-* **Bootstrap 95% intervals** (default 500 resamples, percentile method) over samples of the pooled out-of-fold predictions. They
-  describe sampling variation of the evaluation set only, not variation from retraining, so they are optimistic.
+* **Bootstrap 95% intervals** (default 500 resamples, percentile method) over samples of the pooled out-of-fold predictions, or
+  over whole groups when rows share one. They describe sampling variation of the evaluation set only, not variation from retraining, so they are optimistic.
 * **Prediction intervals** are cross-conformal absolute-error intervals at level 1 - alpha (default 90%). For every held-out fold, the
   half-width is the finite-sample-corrected quantile of the absolute out-of-fold residuals of the *other* folds, and coverage is
   measured on the held-out fold. The report gives the nominal level, the held-out coverage, the mean width, the width used for new
@@ -100,19 +115,22 @@ compare across people or groups.
 ## 9. Comparing models
 
 * `paired_comparison`: per-sample difference in absolute error between two models, with a bootstrap interval and a Wilcoxon
-  signed-rank p-value. It ignores variance from retraining.
+  signed-rank p-value. It ignores variance from retraining. With grouped rows the interval draws whole groups and the test takes
+  one mean difference per group.
 * `corrected_resampled_ttest` (Nadeau and Bengio, 2003): a t-test on the fold-level MAE differences that inflates the variance by the
   test-to-train ratio, because the training sets of different folds overlap.
 
-Both are reported. Neither is adjusted for multiple comparisons, and a "significant" difference of a fraction of a year is rarely a
-scientifically meaningful one.
+Both are reported, each with a Holm (1979) adjustment over its family of comparisons (the best model against every other one),
+which controls the chance of one or more false positives without assuming independence. A "significant" difference of a fraction of
+a year is still rarely a scientifically meaningful one.
 
 ## 10. Label-permutation null
 
 For the best model, ages are shuffled across samples and the **entire** protocol (screening, tuning, fitting, prediction) is rerun
 `permutation_runs` times. The p-value is `(1 + #{null MAE <= observed MAE}) / (B + 1)`, and the smallest possible value, `1 / (B + 1)`,
 is printed next to it. A leak-free pipeline on shuffled labels falls back to the baseline (null skill near zero or negative); a
-pipeline that still beats the baseline on shuffled ages has a leak.
+pipeline that still beats the baseline on shuffled ages has a leak. With grouped rows each group's mean age moves to another
+group and every row keeps its offset from that mean, so the shuffled data are grouped as the real data are.
 
 The shuffles are independent, so they run in parallel (`permutation_workers`, or `bioage run --workers N`; the default is up to 8
 processes). The result does not depend on the number of workers: every shuffled label vector is drawn up front from one generator
@@ -138,6 +156,10 @@ after another, and the real GEO validation (656 samples, 20,000 probes, 200 shuf
   `shap` package accumulates tree attributions in single precision (observed efficiency errors were 4.5e-7 years for scikit-learn
   trees and 5.4e-5 years for XGBoost). The tolerance used is written into the explanation. They are marginal attributions of the
   fitted model, not causal effects.
+* **Subgroups** (`bioage/evaluation/subgroups.py`): for the best model, MAE, bias, mean age-adjusted gap, skill against the baseline
+  and interval coverage within the groups the data record (sex, race and ethnicity as NHANES codes it, survey cycle, batch, plate,
+  centre or site, cohort, smoking status, or a `group` column with at most 30 values). Groups of fewer than 30 are listed with
+  their size only. These are descriptions, not tests.
 
 ## 12. External validation
 
@@ -190,18 +212,56 @@ cohort alone.
 An earlier version of this project shipped short, hand-typed "subsets" of the Horvath and Hannum clocks with invented weights. They
 could not be reproduced from the papers and have been removed.
 
-## 14. Final model and new predictions
+## 14. Testing the age gap against death
+
+When a data set has follow-up (the NHANES linked mortality files, your own follow-up columns, or the simulator), a run with
+`outcome: "mortality"` asks whether, at the same age and sex, people with a higher age gap die sooner
+(`bioage/evaluation/outcomes.py` and `survival.py`).
+
+* **The gap** is the residual of the out-of-fold predicted age on chronological age (section 7). No model ever saw the outcome.
+* **Two Cox models**, fitted by Newton-Raphson with Efron's handling of tied times: age and age squared (plus sex, when it is
+  recorded for at least 90% of participants), and the same terms plus the gap in standard deviations.
+* **Reported:** the hazard ratio per standard deviation and per 5 years with 95% Wald intervals; the likelihood-ratio p-value,
+  Holm-adjusted across predictors; Harrell's C with and without the gap, with a bootstrap interval for the difference (people are
+  resampled, risk scores stay fixed); and the Grambsch-Therneau test of proportional hazards.
+* **Grouped rows** (repeated examinations, families): with 30 or more groups, the intervals and p-values come from the
+  cluster-robust variance (Lin and Wei, 1989) in place of the likelihood-ratio test, the C-index bootstrap draws whole groups, the
+  proportional-hazards test uses one row per group (the longest follow-up), and the minimum of 10 deaths counts groups with a
+  death. With fewer than 30 groups that variance is itself unreliable: rows are treated as independent and the result says that
+  this is too optimistic if a group is one person.
+* **Refusals and flags:** no hazard ratio with fewer than 10 deaths, for a model whose terms are collinear or whose estimate does
+  not converge (for example when all deaths fall in one sex), or for an age gap that is the same for everyone; a warning when there are fewer than 10 deaths per model term, or
+  the median follow-up is under 5 years.
+* **PhenoAge**, when it can be computed, is tested the same way. It was built to predict mortality, so it is a positive control rather
+  than a competitor on equal terms.
+
+**NHANES follow-up.** `bioage outcomes nhanes_2017_2018` downloads the NCHS public-use Linked Mortality File of each cycle
+(follow-up to 31 December 2019) and links it by respondent number. A participant has follow-up when NCHS marks them eligible for
+linkage, with a known vital status and a follow-up time counted from the examination, when the blood was drawn. NCHS replaced some
+follow-up times and causes of death in the public files with synthetic values; vital status was not changed. Survey weights are not
+used. Features, ages and the data fingerprint are unchanged by linking.
+
+The Cox model is tested against a loop-by-loop partial likelihood with numerical optimisation, the published 6-mercaptopurine
+analysis (Freireich et al., 1963), the log-rank test and a planted hazard ratio; the cluster-robust error against a jackknife over
+clusters and against copied rows.
+
+## 15. Final model and new predictions
 
 After validation, the best model is refitted on all samples and stored with the training ranges, medians and the conformal
 half-width. For a new person, BioAge-X returns the predicted age, an interval, an attribution for each feature, and a warning for
 every value outside the range seen in training. A table of many people can be scored from a CSV file. Only model files written by
 the same installation (and checked against a recorded SHA-256) are ever loaded; uploaded model files are refused.
 
-## 15. What is not done
+Each prediction also carries `n_implausible_inputs` (values far outside anything expected in a living adult in the model's units,
+which usually means a unit mix-up; for methylation, values outside 0 to 1) and `plausible_prediction` (a predicted age between 0 and
+130). An id column in the file is copied to the results.
 
-Outcome validation (mortality, disease), longitudinal or test-retest analysis, sex- or ancestry-specific models, correction for
-methylation batch or cell-type composition, adjustment for multiple comparisons, and nested selection of the "best" model. These
-are listed in [LIMITATIONS.md](LIMITATIONS.md) because they change what a result can be used for.
+## 16. What is not done
+
+Outcomes other than death (disease onset, hospital admission), cause-specific mortality and competing risks, survey-weighted
+estimates, longitudinal or test-retest analysis, sex- or ancestry-specific models, correction for methylation batch or cell-type
+composition, and adjustment of p-values across runs. These are listed in [LIMITATIONS.md](LIMITATIONS.md) because they change what a
+result can be used for.
 
 ## References
 
@@ -212,3 +272,12 @@ are listed in [LIMITATIONS.md](LIMITATIONS.md) because they change what a result
 * Lundberg SM, Lee SI. A unified approach to interpreting model predictions. *NeurIPS* 2017.
 * Barber RF, et al. Predictive inference with the jackknife+. *Annals of Statistics* 2021;49(1):486-507 (the cross-conformal idea).
 * Ojala M, Garriga GC. Permutation tests for studying classifier performance. *JMLR* 2010;11:1833-1863.
+* Varma S, Simon R. Bias in error estimation when using cross-validation for model selection. *BMC Bioinformatics* 2006;7:91.
+* Holm S. A simple sequentially rejective multiple test procedure. *Scand J Statist* 1979;6(2):65-70.
+* Cox DR. Regression models and life-tables. *J R Stat Soc B* 1972;34(2):187-220.
+* Efron B. The efficiency of Cox's likelihood function for censored data. *J Am Stat Assoc* 1977;72(359):557-565.
+* Harrell FE, et al. Evaluating the yield of medical tests. *JAMA* 1982;247(18):2543-2546.
+* Grambsch PM, Therneau TM. Proportional hazards tests and diagnostics based on weighted residuals. *Biometrika* 1994;81(3):515-526.
+* National Center for Health Statistics. [Public-use Linked Mortality Files](https://www.cdc.gov/nchs/data-linkage/mortality-public.htm).
+* Lin DY, Wei LJ. The robust inference for the Cox proportional hazards model. Journal of the American Statistical Association.
+  1989;84:1074-1078.

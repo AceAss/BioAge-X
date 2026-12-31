@@ -17,6 +17,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 
 from bioage.data.nhanes import lab_change_warning
+from bioage.evaluation import outcomes as outcome_mod
 from bioage.evaluation import stats as st
 from bioage.models import zoo
 
@@ -96,8 +97,9 @@ def external_validation(train_ds, test_ds, model_id: str = "ridge", *, seed: int
     metrics = st.basic_metrics(yte, pred)
     base_mae = st.baseline_mae(float(ytr.mean()), yte)
     metrics["skill"] = st.skill_score(metrics["mae"], base_mae)
+    groups = test_ds.meta["group"].to_numpy() if "group" in test_ds.meta.columns else None
     ci = st.bootstrap_ci(yte, pred, metrics=("mae", "rmse", "r2", "pearson_r", "calibration_slope", "bias"),
-                         n_boot=n_bootstrap, seed=seed) if n_bootstrap > 0 else {}
+                         n_boot=n_bootstrap, seed=seed, groups=groups) if n_bootstrap > 0 else {}
     lo, hi = float(ytr.min()), float(ytr.max())
     warnings_out: List[str] = []
     outside = float(((yte < lo) | (yte > hi)).mean())
@@ -116,13 +118,22 @@ def external_validation(train_ds, test_ds, model_id: str = "ridge", *, seed: int
     if lab:
         warnings_out.append(lab)
 
+    # follow-up of the external cohort: the frozen model's age gap, and the reference clocks', tested against death
+    outcomes = None
+    if test_ds.outcomes is not None:
+        predictions: Dict[str, Any] = {model_id: pd.Series(pred, index=test_ds.X.index)}
+        names, kinds = {model_id: zoo.MODELS[model_id].label}, {}
+        for cid, name, series in outcome_mod.reference_predictions(test_ds):
+            predictions[cid], names[cid], kinds[cid] = series, name, "reference"
+        outcomes = outcome_mod.analyse(test_ds, predictions, labels=names, kinds=kinds, n_boot=n_bootstrap, seed=seed)
+
     return {
         "model": model_id, "train_dataset": train_ds.id, "test_dataset": test_ds.id,
         "n_train": int(len(ytr)), "n_test": int(len(yte)), "n_features": len(shared),
         "metrics": metrics, "ci95": {k: list(v) for k, v in ci.items()},
         "baseline_mae": base_mae,
         "age_range": {"train": [lo, hi], "test": [float(yte.min()), float(yte.max())], "test_fraction_outside_train_range": outside},
-        "shift": shift, "warnings": warnings_out,
+        "shift": shift, "warnings": warnings_out, "outcomes": outcomes,
         "predictions": [{"sample_id": str(i), "chronological": float(a), "predicted": float(b)}
                         for i, a, b in zip(test_ds.X.index, yte, pred)],
     }

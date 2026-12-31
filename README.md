@@ -2,15 +2,16 @@
 
 A workbench for validating biological-age models. You give it a cohort with ages, it fits several models under a protocol designed
 to catch the usual mistakes, and it tells you how far the results can be trusted: against a baseline that always guesses the
-average age, against a published formula, against shuffled ages, and against a second cohort.
+average age, against a published formula, against shuffled ages, against a second cohort, and, where follow-up exists, against
+who died.
 
 It works with cohort data you download or upload, and it includes a simulator so that every feature can be tried without any data.
 
 > **Status.** The demonstration tables below come from **simulated** data. The download code has been run against the live CDC
 > and NCBI servers once, by the project owner on a Windows machine, and models were validated on real NHANES and GEO data; that
 > run is reported in [docs/VALIDATION.md](docs/VALIDATION.md) with what it does and does not show, and nobody has reproduced it
-> since. The tool is a research instrument, not a diagnostic: an estimate of biological age is a statistical quantity about a
-> model, not a medical finding.
+> since. The analyses added in 3.0 have only been run on simulated data and local stand-ins. The tool is a research instrument, not
+> a diagnostic: an estimate of biological age is a statistical quantity about a model, not a medical finding.
 
 ## Quick start
 
@@ -36,12 +37,20 @@ same runs, or run `bioage show <run id>` for the results as Markdown.
 * **Checks the checks.** A label-permutation test (does the pipeline find structure in shuffled ages?), noise and missing-data
   stress tests, feature ablation, and a pre-flight audit that stops a run on data that cannot give a valid answer (an age column
   hidden among the features, duplicated rows, too few samples).
+* **Asks whether the age gap matters.** With follow-up (NHANES linked mortality, your own columns, or the simulator), Cox models test
+  whether people with a higher age gap die sooner at the same age and sex, with hazard ratios, concordance and a proportional-hazards
+  check.
+* **Measures its own optimism.** Nested selection repeats the choice of model inside every training fold; comparisons with the best
+  model are Holm-adjusted; errors and interval coverage are broken down by sex, ethnicity, batch and other recorded groups.
 * **Transfers.** Fit on one cohort and test on another, with covariate-shift diagnostics, warnings when the cohorts differ enough to
   explain a large error, and a refusal to compare different measurement types.
 * **Quantifies uncertainty.** Bootstrap intervals for every metric, cross-conformal prediction intervals checked against held-out
   coverage, a calibration slope, and age-adjusted acceleration that does not simply grow with age.
-* **Applies the model.** Estimate one person or a whole CSV, with a prediction interval, warnings for values that look like the
-  wrong unit or lie outside anything seen in training, and a per-prediction explanation labelled with how it was computed.
+* **Applies the model.** Estimate one person or a whole CSV (ids carried through), with a prediction interval, warnings for values
+  that look like the wrong unit, cannot be right, or lie outside anything seen in training, and a per-prediction explanation labelled
+  with how it was computed.
+* **Reads real files.** Commas, semicolons or tabs, decimal commas, UTF-8, UTF-16 or Windows code pages; every guess that changes
+  how values are read is reported.
 * **Reports.** A self-contained HTML report (no scripts, no outside requests), a Markdown version, JSON, and a predictions CSV.
 
 What is deliberately not here: made-up clock coefficients. Horvath and Hannum clocks need their official coefficient tables, which
@@ -53,9 +62,11 @@ DunedinPACE are not supported. See [data/reference/README.md](data/reference/REA
 ```text
 bioage datasets                         what can be fetched and what is already local
 bioage fetch <source>                   download a real cohort, or generate a simulated one
-bioage import <file.csv> --name NAME    add your own cohort (one row per sample, an age column, numeric measurements)
+bioage import <file.csv> --name NAME    add your own cohort (one row per sample, an age column, numeric measurements;
+                                        optionally --followup-column and --event-column)
+bioage outcomes <dataset>               link NCHS mortality follow-up to a downloaded NHANES dataset
 bioage run <dataset> [--config FILE]    validate models; flags such as --models --repeats --permutations --workers --group-column
-                                        --stress --ablation
+                                        --stress --ablation --outcome mortality --no-nested
 bioage external <train> <test>          fit on one dataset and test on another
 bioage runs | show <run>                list runs; print one as Markdown
 bioage predict <run> <file.csv>         apply a run's final model to new samples
@@ -71,6 +82,7 @@ Ready-made configurations are in [configs/](configs/README.md) (`quick`, `standa
 | Source | What | Command |
 | --- | --- | --- |
 | NHANES 2015-2018 (CDC) | nine blood biomarkers and age, adults 20 to 79, 2015-2016, 2017-2018 or both pooled | `bioage fetch nhanes_2017_2018` |
+| NCHS linked mortality (CDC) | death and follow-up time to 31 December 2019 for those NHANES participants | `bioage outcomes nhanes_2017_2018` |
 | GEO GSE40279 | whole-blood 450k methylation (Hannum et al. 2013) | `bioage fetch geo_gse40279` |
 | Your own CSV | any numeric measurements with an age column | `bioage import cohort.csv --name mine` |
 
@@ -107,13 +119,16 @@ Tables, intervals and caveats are in [docs/VALIDATION.md](docs/VALIDATION.md).
 
 ## How far to trust it
 
-* Verified: 303 automated tests pass and 6 skip on the development machine (Linux, Python 3.13; the skips need `httpx` or `torch`),
-  including positive controls for leakage, an independent re-implementation of PhenoAge, planted-truth recovery, and byte-identical
-  re-runs with the same seed whatever the number of worker processes. Run against the previous source, the new tests fail, as they should (2.1 against 2.0: 38; 2.1.1 against 2.1.0: 10).
+* Verified: 410 automated tests pass and 6 skip on the development machine (Linux, Python 3.13; the skips need `httpx` or `torch`),
+  including positive controls for leakage, an independent re-implementation of PhenoAge, planted-truth recovery, the Cox model
+  against a published analysis and a brute-force likelihood, and byte-identical re-runs with the same seed whatever the number of
+  worker processes. Run against the previous source, the new tests fail, as they should (2.1 against 2.0: 38; 2.1.1 against 2.1.0:
+  10; 3.0 against 2.1.1: 28 fail, 4 error and four new files cannot be imported).
   The web interface was exercised in headless Chromium at desktop and phone widths in light and dark themes. Version 2.0 was also
   run on Windows 11 with Python 3.12 and every optional package, against the live servers (270 tests passed there and 2 failed;
   2.1 fixes both).
-* Not verified: version 2.1.1 on real data or on Windows, and any reproduction of the real-data run; macOS, Python 3.10, 3.11 and
+* Not verified: versions 2.1.1 and 3.0 on real data or on Windows, the download of the mortality files, any comparison of the Cox
+  model with R or lifelines, and any reproduction of the real-data run; macOS, Python 3.10, 3.11 and
   3.14; browsers other than Chromium; the Docker image (never built); the CI matrix and `ruff` (written, not run in the
   development workspace); PhenoAge's constants against the authors' own code.
 * Inherited layers (repository connectors, knowledge-base clients, network biology, graph neural networks) come from version 1.0.
@@ -127,10 +142,10 @@ Read [docs/LIMITATIONS.md](docs/LIMITATIONS.md) before using a result for anythi
 
 ```text
 bioage/
-  data/          dataset container, NHANES and GEO parsers, downloader, store, upload, simulators
+  data/          dataset container, NHANES, GEO and mortality parsers, downloader, store, CSV reading, upload, simulators
   preprocessing/ in-fold preprocessing
   models/        model zoo, final-model bundle
-  evaluation/    protocol, metrics, intervals, statistics, audit, external validation
+  evaluation/    protocol, metrics, intervals, statistics, audit, subgroups, survival, outcomes, external validation
   benchmarks/    PhenoAge and the coefficient-file reference clocks
   explainability/ attributions with labelled methods
   reporting/     standalone HTML and Markdown report, SVG charts, design tokens

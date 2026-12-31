@@ -6,7 +6,8 @@ It needs the web extra plus Playwright and a Chromium build:
     pip install -e ".[web]" playwright requests && playwright install chromium
 
 The script starts the app on a free local port with throw-away data and run folders, builds the SIMULATED clinical
-cohort, creates one validation run, one run that the audit blocks, and one external validation, then opens every page
+cohort (which has simulated follow-up), creates one validation run with an outcome analysis, one run that the audit
+blocks, and one external validation on a second cohort with follow-up, then opens every page
 in headless Chromium at desktop and phone widths, in light and dark colour schemes. It fails when a page writes a console
 error or warning, throws, scrolls sideways, has no heading, shows an unrendered value ("undefined", "NaN", "[object"), skips a
 heading level, has a control without a name, or shows no focus ring on its first keyboard stops.
@@ -30,6 +31,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 FAST = {"n_repeats": 1, "n_splits": 3, "n_bootstrap": 100, "permutation_runs": 2, "models": ["ridge", "elasticnet"]}
+# What each page that shows follow-up, groups or model choice must contain.
+NEEDS = {"report": ["Does the age gap predict death?", "Subgroups", "Does choosing the best model flatter its error?"],
+         "external": ["Does the age gap predict death?"], "datasets": ["people followed"]}
 VIEWPORTS = [("desktop", 1280, 900), ("phone", 390, 844)]
 UNRENDERED = re.compile(r"\bundefined\b|\bNaN\b|\[object")
 
@@ -122,20 +126,25 @@ def prepare(base: str) -> tuple:
         job = call("GET", f"/api/jobs/{job['job_id']}")
     train = job["dataset_id"]
 
-    def upload(name, ds, leaky=False):
+    def upload(name, ds, leaky=False, follow_up=False):
         df = ds.X.copy()
         df.insert(0, "age", ds.y.to_numpy())
+        data = {"name": name}
         if leaky:
             df["age_in_days"] = df["age"] * 365.25
+        if follow_up:
+            df["followed_months"] = ds.outcomes["time_months"].to_numpy()
+            df["died"] = ds.outcomes["event"].to_numpy().astype(int)
+            data.update(followup_column="followed_months", event_column="died")
         files = {"file": (f"{name}.csv", df.to_csv(index=False).encode(), "text/csv")}
-        return call("POST", "/api/datasets/upload", files=files, data={"name": name})["dataset"]["id"]
+        return call("POST", "/api/datasets/upload", files=files, data=data)["dataset"]["id"]
 
-    second = upload("second clinic (simulated)", simulate_clinical(n=300, seed=5))
+    second = upload("second clinic (simulated)", simulate_clinical(n=300, seed=5), follow_up=True)
     leaky = upload("leaky upload (simulated)", simulate_clinical(n=120, seed=2), leaky=True)
 
     ids = {}
     long_name = "smoke: validation of a simulated clinical cohort with a deliberately long run name that wraps over several lines"
-    ids["report"] = call("POST", "/api/runs", json={"dataset_id": train, "config": FAST, "label": long_name})["run_id"]
+    ids["report"] = call("POST", "/api/runs", json={"dataset_id": train, "config": {**FAST, "outcome": "mortality"}, "label": long_name})["run_id"]
     ids["blocked"] = call("POST", "/api/runs", json={"dataset_id": leaky, "config": FAST, "label": "smoke: blocked"})["run_id"]
     ids["external"] = call("POST", "/api/runs", json={"dataset_id": train, "kind": "external", "test_dataset_id": second,
                                                       "model": "ridge", "label": "smoke: external"})["run_id"]
@@ -201,6 +210,9 @@ def main() -> int:
                             text = page.inner_text("main")
                             if not text.strip():
                                 problems.append(f"{tag} {name}: main area is empty")
+                            for needle in NEEDS.get(name, []):
+                                if needle not in text:
+                                    problems.append(f"{tag} {name}: '{needle}' is missing")
                             bad = UNRENDERED.search(text)
                             if bad:
                                 problems.append(f"{tag} {name}: unrendered value '{bad.group(0)}' in the page text")

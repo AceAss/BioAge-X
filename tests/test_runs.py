@@ -15,8 +15,9 @@ import pytest
 
 from bioage import runs
 from bioage.data import catalog
-from bioage.data.synthetic import simulate_clinical
-from bioage.models.bundle import BUNDLE_FILE, META_FILE, ModelBundle
+from bioage.data.synthetic import simulate_clinical, simulate_methylation
+from bioage.evaluation.protocol import ValidationConfig, run_validation
+from bioage.models.bundle import BUNDLE_FILE, META_FILE, ModelBundle, fit_bundle
 from bioage.reporting import render_html, render_markdown
 
 FAST = {"n_repeats": 1, "n_splits": 3, "n_bootstrap": 0, "models": ["ridge"], "reference_clocks": False}
@@ -382,3 +383,14 @@ def test_external_validation_run_end_to_end():
     html = (runs.run_dir(rid) / "report.html").read_text()
     assert "Simulated data" in html and "Figure 1." in html and "Standardised mean difference" in html and "<script" not in html
     assert "model.joblib" not in r["artifacts"]  # external validation produces a report, not a deployable model
+
+
+def test_a_methylation_bundle_flags_values_that_cannot_be_beta_values():
+    ds = simulate_methylation(n=80, p=60, n_informative=10, seed=4)
+    result = run_validation(ds, ValidationConfig(n_repeats=1, n_splits=3, n_bootstrap=0, models=["ridge"]))
+    bundle = fit_bundle(ds, result)
+    X = ds.X.iloc[:3].copy()
+    X.iloc[1, :2] = [1.7, -0.2]
+    out = bundle.predict(X)
+    assert out["n_implausible_inputs"].tolist() == [0, 2, 0] and out["plausible_prediction"].all()
+    assert any("far outside" in w for w in bundle.check_inputs(X))

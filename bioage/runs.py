@@ -32,6 +32,7 @@ import pandas as pd
 
 from bioage import paths
 from bioage.data import catalog
+from bioage.data.csvio import safe_frame
 from bioage.evaluation.protocol import (
     RunCancelled, ValidationBlocked, ValidationConfig, run_validation,
 )
@@ -90,6 +91,9 @@ def create_run(dataset_id: str, config: Optional[Dict[str, Any]] = None, *, kind
                             "created_at": _now()}
     if kind == "validation":
         spec["config"] = ValidationConfig.from_dict(config).to_dict()
+        if spec["config"].get("outcome") and not (paths.datasets_dir() / dataset_id / "outcomes.csv").exists():
+            raise ValueError("This dataset has no follow-up to test the age gaps against. Link mortality follow-up to it first "
+                             f"(Datasets page, or `bioage outcomes {dataset_id}`), or import your data with follow-up columns.")
     else:
         if not test_dataset_id or not catalog.valid_dataset_id(test_dataset_id):
             raise ValueError("External validation needs a valid test_dataset_id.")
@@ -185,7 +189,7 @@ def _execute_validation(run_id, d: Path, spec, ds, prog, should_stop) -> None:
     report["kind"] = "validation"
     report["run"] = {"run_id": run_id, "label": spec.get("label"), "created_at": spec["created_at"]}
     _write_json(d / "report.json", report)
-    result.oof.to_csv(d / "predictions.csv", index_label="sample_id", float_format="%.6g")
+    safe_frame(result.oof).to_csv(d / "predictions.csv", index_label="sample_id", float_format="%.6g")
 
     _set_status(run_id, progress=0.92, stage="finalise", message="Fitting the final model")
     bundle = fit_bundle(ds, result, n_jobs=cfg.n_jobs)
@@ -216,7 +220,7 @@ def _execute_external(run_id, d: Path, spec, train_ds, prog) -> None:
                 "test": {"id": test_ds.id, "name": test_ds.name, "kind": test_ds.provenance.kind, "fingerprint": test_ds.fingerprint()}})
     _write_json(d / "report.json", res)
     preds = pd.DataFrame(preds)
-    preds.to_csv(d / "predictions.csv", index=False, float_format="%.6g")
+    safe_frame(preds).to_csv(d / "predictions.csv", index=False, float_format="%.6g")
     (d / "report.html").write_text(render_html(res, oof=preds))
 
 
@@ -272,7 +276,8 @@ def load_predictions(run_id: str) -> pd.DataFrame:
     f = run_dir(run_id) / "predictions.csv"
     if not f.exists():
         raise FileNotFoundError("This run has no predictions yet.")
-    return pd.read_csv(f)  # written with %.6g, so exact float parsing has nothing to add (and pandas 3.1 deprecates the option)
+    # ids stay text (007 is not 7). Numbers were written with %.6g, so exact float parsing has nothing to add.
+    return pd.read_csv(f, dtype={"sample_id": str})
 
 
 def load_explanation(run_id: str) -> Dict[str, Any]:

@@ -1,13 +1,14 @@
 cff-version: 1.2.0
 message: "If you use BioAge-X in your work, please cite it as below, and say whether your data were real, simulated or uploaded."
 title: "BioAge-X: a workbench for validating biological-age models"
-version: 2.1.1
+version: 3.0.0
 authors:
   - name: "BioAge-X contributors"
 abstract: >-
   BioAge-X fits biological-age models to cohort data under a validation protocol designed to catch common mistakes
   (age-balanced repeated cross-validation with all preprocessing inside the folds, a mean-age baseline, label-permutation
-  and stress tests, external validation, prediction intervals with held-out coverage) and reports how far the results can be trusted.
+  and stress tests, external validation, prediction intervals with held-out coverage, nested model selection, subgroup errors) and,
+  where follow-up is available, tests whether the age gap is associated with death. It reports how far the results can be trusted.
   It reads NHANES and GEO data or user-supplied CSV files, scores published clocks only from official coefficient tables,
   and includes a clearly marked simulator. It is a research tool, not a diagnostic.
 url: "https://github.com/AceAss/BioAge-X"
@@ -15,6 +16,8 @@ repository-code: "https://github.com/AceAss/BioAge-X"
 license: Apache-2.0
 keywords:
   - biological age
+  - survival analysis
+  - mortality
   - epigenetic clocks
   - validation
   - reproducibility

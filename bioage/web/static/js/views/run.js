@@ -2,6 +2,7 @@ import { h, fmt, stamp, stateStamp, table, progress, toast, note, clear, labelBo
 import { api, poll } from "../api.js";
 import { figure, errorRuler, forest, scatter, columns, histogram, hbars } from "../charts.js";
 import { findingsTable, featureName, METHOD_NAMES } from "../shared.js";
+import { linkageTable, nestedSection, outcomeSentence, outcomesSection, subgroupsSection } from "../outcomes.js";
 
 const NOTE = {
   synthetic: "The numbers show that the software and the protocol work. They are not evidence about human ageing.",
@@ -42,7 +43,7 @@ function back() { return h("p", { class: "small" }, h("a", { href: "#/runs" }, "
 function drawPending(root, run) {
   const stateHost = h("p", null, stateStamp(run.state)), ext = run.spec.kind === "external", cfg = run.spec.config || {};
   const settings = ext ? `Fit on ${run.dataset_name}, tested on ${run.test_name}, using ${run.spec.model}.`
-    : `${run.spec.label ? `${run.dataset_name}: ` : ""}${cfg.n_repeats} repeat${cfg.n_repeats > 1 ? "s" : ""} of ${cfg.n_splits}-fold cross-validation${cfg.models ? ` with ${cfg.models.length} model${cfg.models.length > 1 ? "s" : ""}` : ""}; ${[cfg.permutation_runs ? `${cfg.permutation_runs} permutation runs` : null, cfg.stress ? "stress test" : null, cfg.ablation ? "ablation" : null].filter(Boolean).join(", ") || "no extra checks"}.`;
+    : `${run.spec.label ? `${run.dataset_name}: ` : ""}${cfg.n_repeats} repeat${cfg.n_repeats > 1 ? "s" : ""} of ${cfg.n_splits}-fold cross-validation${cfg.models ? ` with ${cfg.models.length} model${cfg.models.length > 1 ? "s" : ""}` : ""}; ${[cfg.nested_selection && (!cfg.models || cfg.models.length > 1) ? "nested model selection" : null, cfg.outcome ? "age gaps tested against death" : null, cfg.permutation_runs ? `${cfg.permutation_runs} permutation runs` : null, cfg.stress ? "stress test" : null, cfg.ablation ? "ablation" : null].filter(Boolean).join(", ") || "no extra checks"}.`;
   root.append(back(), h("h1", null, run.spec.label || (ext ? `External test on ${run.test_name}` : `Validation of ${run.dataset_name}`)),
     h("p", { class: "lede" }, settings), h("p", { class: "small muted" }, `Run ${run.run_id}`), stateHost);
   let update = () => {};
@@ -94,6 +95,8 @@ async function drawValidation(root, run, rep) {
   root.append(prose("On ", b(String(ds.n_samples)), ` samples aged ${fmt.num(ds.age.min, 0)} to ${fmt.num(ds.age.max, 0)} years, the best model, `, b(bm.label), ", was off by ", b(`${fmt.num(mm.mae.mean)} years`),
     ` on average${ci[0] != null ? ` (95% CI ${fmt.num(ci[0])} to ${fmt.num(ci[1])})` : ""} when predicting chronological age for samples it had not been trained on. Always guessing the average age is off by ${fmt.num(base)} years, `,
     skill != null && skill > 0.02 ? `so the model removes ${fmt.pct(skill)} of that error.` : "so this model does not beat simply guessing the average age."));
+  const sentence = outcomeSentence(rep.outcomes, best);
+  if (sentence) root.append(sentence);
   root.append(figure(n++, errorRuler({ label: bm.label, mae: mm.mae.mean, lo: ci[0], hi: ci[1], baseline: base }), "Typical prediction error of the best model compared with guessing the average age for everyone. The black whisker is the 95% bootstrap interval over samples."));
   const figs = [["Typical error (MAE)", [fmt.num(mm.mae.mean), h("small", null, " years")]], ["Guess-the-average error", [fmt.num(base), h("small", null, " years")]], ["Error removed (skill)", skill != null ? fmt.pct(skill) : "n/a"], ["R²", fmt.num(mm.r2.mean, 2)]];
   if (bm.conformal) figs.push([`Held-out coverage, ${fmt.pct(1 - bm.conformal.alpha)} interval`, fmt.pct(bm.conformal.coverage_mean)]);
@@ -105,6 +108,8 @@ async function drawValidation(root, run, rep) {
     h("a", { class: "btn", href: `/api/runs/${run.run_id}/predictions.csv` }, "Download predictions (CSV)"), h("button", { class: "btn danger", type: "button", onclick: () => del(run.run_id) }, "Delete run"));
   root.append(actions);
   const sections = [["audit", "Data audit"], ["accuracy", "Accuracy"], ["bias", "Bias and uncertainty"]];
+  if (rep.subgroups?.columns?.length) sections.push(["subgroups", "Subgroups"]);
+  if (rep.outcomes) sections.push(["outcomes", "Age gap and death"]);
   const imp = (rep.importance || {})[best];
   if (imp && imp.features?.length) sections.push(["reliance", "What the model relies on"]);
   if (rep.permutation || rep.stress || rep.ablation) sections.push(["robust", "Robustness checks"]);
@@ -144,10 +149,17 @@ async function drawValidation(root, run, rep) {
 
   const cmp = rep.comparisons || [];
   if (cmp.length) {
-    root.append(h("h3", null, "Is the best model really better than the others?"), table(["Comparison", "MAE difference (years) [95% CI]", "Wilcoxon p", "Corrected t-test p"],
-      cmp.map((c) => { const po = c.paired_oof || {}, ct = c.corrected_t_test || {}; return [`${rep.models[c.best].label} vs ${rep.models[c.other].label}`, po.ci_low != null ? `${fmt.num(po.mae_diff_a_minus_b, 2)} [${fmt.num(po.ci_low, 2)}, ${fmt.num(po.ci_high, 2)}]` : "n/a", fmt.p(po.wilcoxon_p), fmt.p(ct.p_value)]; }), { numeric: [1, 2, 3], stack: true }),
-      small("A negative difference favours the first model. The corrected resampled t-test (Nadeau and Bengio, 2003) accounts for training sets that overlap between folds; the Wilcoxon test treats samples as independent and is descriptive only."));
+    let adjusted = false;
+    const crow = cmp.map((c) => {
+      const po = c.paired_oof || {}, ct = c.corrected_t_test || {};
+      adjusted = adjusted || "wilcoxon_p_holm" in po || "p_value_holm" in ct;
+      return [`${rep.models[c.best].label} vs ${rep.models[c.other].label}`, po.ci_low != null ? `${fmt.num(po.mae_diff_a_minus_b, 2)} [${fmt.num(po.ci_low, 2)}, ${fmt.num(po.ci_high, 2)}]` : "n/a",
+        fmt.p(po.wilcoxon_p_holm ?? po.wilcoxon_p), fmt.p(ct.p_value_holm ?? ct.p_value)];
+    });
+    root.append(h("h3", null, "Is the best model really better than the others?"), table(["Comparison", "MAE difference (years) [95% CI]", "Wilcoxon p", "Corrected t-test p"], crow, { numeric: [1, 2, 3], stack: true }),
+      small(`A negative difference favours the first model. The corrected resampled t-test (Nadeau and Bengio, 2003) accounts for training sets that overlap between folds; the Wilcoxon test treats samples as independent and is descriptive only.${adjusted ? ` p values are adjusted for the ${cmp.length} comparisons (Holm).` : ""}`));
   }
+  root.append(...nestedSection(rep));
 
   // ---- bias and uncertainty
   root.append(h("h2", { id: "bias" }, "Bias and uncertainty"));
@@ -162,6 +174,10 @@ async function drawValidation(root, run, rep) {
     root.append(prose(`Prediction intervals for single samples use cross-conformal calibration. A nominal ${fmt.pct(cf.target_coverage)} interval has a half-width of `, b(`±${fmt.num(cf.half_width_deploy)} years`), ", and it covered the true age in ", b(fmt.pct(cf.coverage_mean, 1)), ` of held-out samples (fold-to-fold SD ${fmt.pct(cf.coverage_sd, 1)}). Coverage by age tercile:`),
       table(["Age band (years)", "Samples", "Coverage"], cf.coverage_by_age_tercile.map((t) => [`${fmt.num(t.age_lo, 0)} to ${fmt.num(t.age_hi, 0)}`, t.n, t.coverage != null ? fmt.pct(t.coverage, 1) : "n/a"]), { numeric: [1, 2] }), small(cf.note));
   }
+
+  // ---- subgroups and follow-up
+  root.append(...subgroupsSection(rep.subgroups));
+  if (rep.outcomes) root.append(...outcomesSection(rep.outcomes, { highlight: best, nextFigure: () => n++ }));
 
   // ---- reliance
   if (imp && imp.features?.length) {
@@ -193,10 +209,19 @@ async function drawValidation(root, run, rep) {
   root.append(h("h2", { id: "methods" }, "Methods"), h("ul", { class: "prose" }, [
     h("li", null, b("Splitting. "), `${pr.splitting}. Every sample is predicted only by models that did not see it.`),
     h("li", null, b("Preprocessing. "), `${cap(pr.preprocessing.scope)}: missing-value handling, imputation, feature screening and scaling are fitted on the training fold only.`),
-    h("li", null, b("Tuning. "), `${cap(pr.tuning)}.`), h("li", null, b("Baseline. "), `${cap(pr.baseline)}.`), h("li", null, b("Intervals. "), `${cap(pr.uncertainty)}.`)]),
+    h("li", null, b("Tuning. "), `${cap(pr.tuning)}.`), h("li", null, b("Baseline. "), `${cap(pr.baseline)}.`), h("li", null, b("Intervals. "), `${cap(pr.uncertainty)}.`),
+    rep.outcomes?.results ? h("li", null, b("Follow-up. "), "Cox proportional-hazards models with Efron ties; likelihood-ratio tests; Harrell’s C with bootstrap intervals for the change; Grambsch–Therneau check of proportionality.") : null]),
+    ...followUpData(rep.outcomes),
     h("h3", null, "Data provenance"), table(["Field", "Value"], [["Source", pv.source], ["Accession", pv.accession], ["URL", pv.url], ["Licence", pv.license], ["Citation", pv.citation], ["Retrieved", pv.retrieved_at], ["Processing", (pv.processing || []).join("; ")], ["Notes", (pv.notes || []).join("; ")]].filter(([, v]) => v)),
     h("h3", null, "Environment"), table(["Package", "Version"], Object.entries(rep.environment).map(([k, v]) => [k, v])),
     h("h3", null, "Configuration"), h("pre", { class: "small", style: "overflow:auto" }, JSON.stringify(pr.config, null, 1)));
+}
+
+// Where the follow-up came from, for the methods section.
+function followUpData(oc) {
+  const o = oc?.outcome;
+  if (!o) return [];
+  return [h("h3", null, "Follow-up data"), table(["Field", "Value"], [["Description", o.description], ["Time origin", o.time_origin], ["URL", o.url], ["SHA-256 of the follow-up table", o.sha256]].filter(([, v]) => v)), linkageTable(oc)];
 }
 
 // ------------------------------------------------------------------------------------------------ external
@@ -209,15 +234,19 @@ async function drawExternal(root, run, rep) {
   for (const k of new Set([tr.kind, te.kind])) if (NOTE[k]) root.append(note("warn", b(`${KIND[k]}. `), NOTE[k]));
   root.append(prose("A ", b(modelName), " model fitted on ", b(tr.name), ` (${rep.n_train} samples) was applied without refitting to `, b(te.name), ` (${rep.n_test} samples). It was off by `, b(`${fmt.num(m.mae)} years`),
     ci ? ` (95% CI ${fmt.num(ci[0])} to ${fmt.num(ci[1])})` : "", ` on average. Guessing the training cohort’s average age would be off by ${fmt.num(base)} years, a skill of ${fmt.pct(m.skill)}.`));
-  root.append(figure(1, errorRuler({ label: `${modelName} on ${te.name}`, mae: m.mae, lo: ci?.[0], hi: ci?.[1], baseline: base }), "Typical error in the external cohort compared with guessing the training cohort’s average age."));
+  let n = 1;
+  const sentence = outcomeSentence(rep.outcomes, rep.model);
+  if (sentence) root.append(sentence);
+  root.append(figure(n++, errorRuler({ label: `${modelName} on ${te.name}`, mae: m.mae, lo: ci?.[0], hi: ci?.[1], baseline: base }), "Typical error in the external cohort compared with guessing the training cohort’s average age."));
   root.append(h("dl", { class: "figs" }, [["Typical error (MAE)", [fmt.num(m.mae), h("small", null, " years")]], ["Guess-the-average error", [fmt.num(base), h("small", null, " years")]], ["Error removed (skill)", fmt.pct(m.skill)], ["R²", fmt.num(m.r2, 2)], ["Mean error (bias)", [fmt.num(m.bias), h("small", null, " years")]]].map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))));
   for (const w of (rep.warnings || []).filter((x) => !/simulated or uploaded/i.test(x))) root.append(note("warn", b("Warning. "), w));
   root.append(h("div", { class: "row" }, h("a", { class: "btn", href: `/api/runs/${run.run_id}/report.html`, target: "_blank", rel: "noopener" }, "Open printable report"), h("a", { class: "btn", href: `/api/runs/${run.run_id}/predictions.csv` }, "Download predictions (CSV)"), h("button", { class: "btn danger", type: "button", onclick: () => del(run.run_id) }, "Delete run")));
   root.append(h("h2", null, "Predictions in the external cohort"));
-  if (pred) root.append(figure(2, scatter(pred.data.chronological, pred.data.predicted, { sampleIds: pred.data.sample_id, pointLabel: "Sample (external cohort)" }), "Predicted against chronological age in the external cohort. The model was not refitted or recalibrated on these samples."));
+  if (pred) root.append(figure(n++, scatter(pred.data.chronological, pred.data.predicted, { sampleIds: pred.data.sample_id, pointLabel: "Sample (external cohort)" }), "Predicted against chronological age in the external cohort. The model was not refitted or recalibrated on these samples."));
   const cis = rep.ci95 || {};
   const METRICS = [["mae", "Mean absolute error (years)"], ["rmse", "Root-mean-square error (years)"], ["r2", "R\u00b2"], ["pearson_r", "Correlation with age (r)"], ["calibration_slope", "Calibration slope"], ["bias", "Mean error, predicted minus actual (years)"]];
   root.append(table(["Metric", "Value", "95% CI"], METRICS.map(([k, name]) => [name, fmt.num(m[k], 3), cis[k] ? `[${fmt.num(cis[k][0], 3)}, ${fmt.num(cis[k][1], 3)}]` : "n/a"]), { numeric: [1, 2] }));
+  if (rep.outcomes) root.append(...outcomesSection(rep.outcomes, { highlight: rep.model, nextFigure: () => n++ }), ...followUpData(rep.outcomes));
   const sh = rep.shift, ar = rep.age_range;
   root.append(h("h2", null, "How different are the cohorts?"), prose(`Training ages span ${fmt.num(ar.train[0], 0)} to ${fmt.num(ar.train[1], 0)}; test ages span ${fmt.num(ar.test[0], 0)} to ${fmt.num(ar.test[1], 0)} (${fmt.pct(ar.test_fraction_outside_train_range)} of test samples are outside the training range). `,
     sh.adversarial_auc != null ? ["A classifier tells the two cohorts apart with an AUC of ", b(fmt.num(sh.adversarial_auc, 2)), " (0.5 means indistinguishable). "] : "", "The largest differences in feature means, in training standard deviations:"),
