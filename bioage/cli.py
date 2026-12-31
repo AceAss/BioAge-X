@@ -30,7 +30,8 @@ def _table(rows: List[List[str]], headers: List[str]) -> str:
 def cmd_datasets(a) -> int:
     from bioage.data import catalog
     have = {d["id"]: d for d in catalog.list_datasets()}
-    rows = [[s["id"], s["kind"], s["modality"], s["status"].replace("_", " "), s["title"]] for s in catalog.list_sources()]
+    rows = [[s["id"], s["kind"], s["modality"], s["status"].replace("_", " ") + (" + follow-up" if (have.get(s["id"]) or {}).get("outcomes") else ""),
+             s["title"]] for s in catalog.list_sources()]
     print(_table(rows, ["id", "kind", "modality", "status", "title"]))
     extra = [d for d in have.values() if d["id"] not in catalog.SOURCES]
     if extra:
@@ -52,16 +53,36 @@ def cmd_fetch(a) -> int:
     return 0
 
 
+def cmd_outcomes(a) -> int:
+    """Link NCHS mortality follow-up to a downloaded NHANES dataset."""
+    from bioage.data import catalog
+    try:
+        ds = catalog.link_mortality(a.dataset, refresh=a.refresh,
+                                    progress=lambda m, f: print(f"  {f:4.0%} {m}" if f is not None else f"       {m}", file=sys.stderr))
+    except (ValueError, FileNotFoundError) as exc:
+        return _err(str(exc))
+    s = ds.outcome_summary()
+    for cycle, c in ds.outcome_info["counts"].items():
+        print(f"  {cycle}: {c['participants']} participants, {c['with_follow_up_from_exam']} with follow-up, {c['deaths']} deaths")
+    print(f"{ds.id}: follow-up linked for {s['n_with_follow_up']} participants, {s['n_events']} deaths, median "
+          f"{s['median_follow_up_years']:.1f} years. Test the age gaps with: bioage run {ds.id} --outcome mortality")
+    return 0
+
+
 def cmd_import(a) -> int:
     from bioage.data import catalog
     from bioage.data.upload import dataset_from_csv
     try:
         ds = dataset_from_csv(Path(a.csv), name=a.name, age_column=a.age_column, id_column=a.id_column, sex_column=a.sex_column,
-                              group_column=a.group_column, modality=a.modality, ds_id=a.id, filename=Path(a.csv).name)
+                              group_column=a.group_column, modality=a.modality, ds_id=a.id, filename=Path(a.csv).name,
+                              followup_column=a.followup_column, event_column=a.event_column, followup_unit=a.followup_unit)
     except (ValueError, OSError) as exc:
         return _err(str(exc))
     catalog.save_dataset(ds)
     print(f"{ds.id}: {ds.n_samples} samples x {ds.X.shape[1]} features, modality {ds.modality}, kind upload")
+    if ds.outcomes is not None:
+        s = ds.outcome_summary()
+        print(f"  follow-up: {s['n_with_follow_up']} samples, {s['n_events']} deaths, median {s['median_follow_up_years']:.1f} years")
     for n in ds.provenance.notes[1:] + ds.provenance.processing[1:]:
         print("  note:", n)
     return 0
@@ -109,7 +130,8 @@ def cmd_run(a) -> int:
     cfg.update({k: v for k, v in {"models": a.models.split(",") if a.models else None, "n_repeats": a.repeats, "n_splits": a.folds,
                                    "seed": a.seed, "permutation_runs": a.permutations, "n_bootstrap": a.bootstrap,
                                    "permutation_workers": a.workers, "group_column": a.group_column,
-                                   "stress": True if a.stress else None, "ablation": True if a.ablation else None}.items() if v is not None})
+                                   "stress": True if a.stress else None, "ablation": True if a.ablation else None,
+                                   "nested_selection": a.nested, "inner_splits": a.inner_folds, "outcome": a.outcome}.items() if v is not None})
     try:
         rid = runs.create_run(a.dataset, cfg, label=a.label)
     except (ValueError, FileNotFoundError) as exc:
@@ -149,21 +171,24 @@ def cmd_show(a) -> int:
 
 
 def cmd_predict(a) -> int:
-    import pandas as pd
     from bioage import runs
+    from bioage.data.csvio import ID_COLUMNS, prediction_columns, read_table, safe_frame
     try:
         bundle = runs.load_bundle(a.run)
-    except (ValueError, FileNotFoundError) as exc:
+        df, notes = read_table(Path(a.csv).read_bytes(), text_columns=[a.id_column] if a.id_column else ID_COLUMNS)
+        id_col, ages, age_notes = prediction_columns(df, a.id_column, a.age_column)
+        warns = bundle.check_inputs(df)
+        out = bundle.predict(df, ages)
+    except (ValueError, OSError) as exc:
         return _err(str(exc))
-    df = pd.read_csv(a.csv)
-    age = pd.to_numeric(df[a.age_column], errors="coerce").to_numpy() if a.age_column and a.age_column in df.columns else None
-    for w in bundle.check_inputs(df):
+    for n in notes + age_notes:
+        print("note:", n, file=sys.stderr)
+    for w in warns:
         print("warning:", w, file=sys.stderr)
-    try:
-        out = bundle.predict(df, age)
-    except ValueError as exc:
-        return _err(str(exc))
-    out.round(3).to_csv(a.output or sys.stdout, index=False)
+    # The first column says who each prediction is for: the file's own ids where it has them, row numbers otherwise.
+    ids = df[id_col].to_numpy() if id_col else range(1, len(df) + 1)
+    out.insert(0, "row" if not id_col else id_col if id_col not in out.columns else f"{id_col}_in_file", ids)
+    safe_frame(out.round(3)).to_csv(a.output or sys.stdout, index=False)
     if bundle.dataset_kind != "real":
         print(f"note: this model was trained on {bundle.dataset_kind} data; its predictions are not meaningful for real people.", file=sys.stderr)
     return 0
@@ -212,7 +237,8 @@ def cmd_demo(a) -> int:
     from bioage import runs
     from bioage.data import catalog
     print("Demo on SIMULATED data. It shows that the software works; it says nothing about real people.", file=sys.stderr)
-    for src, cfg in (("synthetic_clinical", {"n_repeats": 3, "permutation_runs": 10, "stress": True, "ablation": True}),
+    for src, cfg in (("synthetic_clinical", {"n_repeats": 3, "permutation_runs": 10, "stress": True, "ablation": True,
+                                             "outcome": "mortality"}),
                      ("synthetic_methylation", {"n_repeats": 2, "permutation_runs": 5})):
         catalog.build_source(src)
         rid = runs.create_run(src, cfg, label=f"Demo: {catalog.SOURCES[src].title}")
@@ -250,12 +276,20 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("csv")
     i.add_argument("--name", required=True)
     i.add_argument("--age-column", default="age")
-    i.add_argument("--id-column")
+    i.add_argument("--id-column", help="sample ids (default: id, sample_id or SEQN if present); never used as a predictor")
     i.add_argument("--sex-column")
     i.add_argument("--group-column")
     i.add_argument("--modality", choices=["clinical", "methylation"])
     i.add_argument("--id")
+    i.add_argument("--followup-column", help="time from sampling to death or last contact; needs --event-column")
+    i.add_argument("--event-column", help="1/dead or 0/alive at the end of follow-up")
+    i.add_argument("--followup-unit", choices=["months", "years"], default="months")
     i.set_defaults(fn=cmd_import)
+
+    o = sub.add_parser("outcomes", help="link NCHS mortality follow-up to a downloaded NHANES dataset")
+    o.add_argument("dataset")
+    o.add_argument("--refresh", action="store_true")
+    o.set_defaults(fn=cmd_outcomes)
 
     r = sub.add_parser("run", help="validate models on a dataset")
     r.add_argument("dataset")
@@ -267,6 +301,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--bootstrap", type=int)
     r.add_argument("--stress", action="store_true")
     r.add_argument("--ablation", action="store_true")
+    r.add_argument("--outcome", choices=["mortality"], help="test the age gaps against the dataset's follow-up")
+    r.add_argument("--nested", action=argparse.BooleanOptionalAction, default=None,
+                   help="choose the model inside every training fold as well (default: on)")
+    r.add_argument("--inner-folds", type=int, help="folds of the inner cross-validation used by nested selection (default 3)")
     r.add_argument("--workers", type=int, help="processes for the permutation test (default: up to 8; the result does not depend on it)")
     r.add_argument("--group-column", help="metadata column whose values must never be split across folds (a batch, plate or person)")
     r.add_argument("--config", help="JSON file with a validation configuration")
@@ -291,7 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("predict", help="apply a run's final model to a CSV (only use runs you created yourself)")
     pr.add_argument("run")
     pr.add_argument("csv")
-    pr.add_argument("--age-column", default="age")
+    pr.add_argument("--age-column", help="column with chronological age in years (default: age, if the file has one)")
+    pr.add_argument("--id-column", help="column that identifies each row, copied to the output (default: id, sample_id or SEQN)")
     pr.add_argument("-o", "--output")
     pr.set_defaults(fn=cmd_predict)
 

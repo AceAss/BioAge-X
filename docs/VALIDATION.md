@@ -6,9 +6,9 @@ made on another machine, is reported separately below and was not reproduced her
 
 ## In one paragraph
 
-The test suite collects 306 tests and three more modules that skip as a whole without their optional packages: 303 pass, 6 skip
+The test suite collects 413 tests, and three more modules skip as a whole without their optional packages: 410 pass, 6 skip
 because optional packages are not installed (`httpx`, `torch`), none fail (Python 3.13, scikit-learn 1.9.1, Linux, 2 CPUs, about
-80 seconds). The tests include positive controls (a leaky procedure that the protocol must *not* reproduce), planted-truth recovery on
+two minutes). The tests include positive controls (a leaky procedure that the protocol must *not* reproduce), planted-truth recovery on
 simulated cohorts, an independent re-implementation of PhenoAge, and checks that two runs with the same seed give the same bytes,
 whatever the number of worker processes. The web interface was exercised in headless Chromium at desktop and phone widths in
 light and dark themes.
@@ -23,7 +23,7 @@ NHANES 2015-2016 and 2017-2018 files and GEO series GSE40279 and validated model
 
 ```bash
 pip install -e ".[web,dev]"
-python -m pytest tests -q            # 303 passed, 6 skipped on the development machine (about 80 seconds on 2 CPUs)
+python -m pytest tests -q            # 410 passed, 6 skipped on the development machine (about two minutes on 2 CPUs)
 ruff check .                         # ruff's default rules; configured in pyproject.toml, not run in the development workspace
 bioage demo                          # fits both simulated cohorts end to end and writes HTML reports
 pip install playwright && playwright install chromium
@@ -36,25 +36,31 @@ simulated-data stamp. Since 2.1 it also checks, on the report page, that PhenoAg
 and not in Figure 1, and that a long run name does not squeeze the title against the details box (limit: the box is at most 300
 pixels wide); on the runs page, that the external-test form says "Mixed data" when the two cohorts differ in kind and that the list
 stamps such a run as mixed. It was itself checked by injecting faults: a layout fault and a console error (2.0), and the old
-stylesheet and the old list logic (2.1). Each was reported and the exit status was 1.
+stylesheet and the old list logic (2.1). Each was reported and the exit status was 1. Since 3.0 it builds simulated follow-up and also
+checks that the survival, subgroup and nested-selection sections appear on the report and external pages.
 
 ## The test suite
 
 | File | Tests | What it establishes |
 | --- | ---: | --- |
-| `test_protocol.py` | 51 | splitting, preprocessing, leakage controls, metrics, uncertainty, model comparison, planted-truth recovery, determinism, parallel permutation null, progress that never moves backwards, external validation and its warnings (details below) |
+| `test_protocol.py` | 64 | splitting, preprocessing, leakage controls, metrics, uncertainty, model comparison (with Holm adjustment), nested selection, follow-up, planted-truth recovery, determinism, parallel permutation null, progress that never moves backwards, external validation and its warnings (details below); grouped rows |
+| `test_survival.py` | 19 | the Cox model, concordance and proportional-hazards test against independent references (below); separation, collinearity, clustered errors |
+| `test_mortality.py` | 28 | the NCHS fixed-width layout, linkage rules, refusals, the download against a local stand-in, and the `outcomes` step |
+| `test_outcomes.py` | 12 | the age-gap analysis: planted and absent effects, too few deaths, Holm, sex adjustment, repeated rows, degenerate gaps |
 | `test_data_layer.py` | 76 | the dataset container and its reference block, NHANES and GEO parsing (any line ending, blank lines, clock probes read apart from the model matrix), the NHANES lab-change note and warning, the downloader, the dataset store, the simulators |
 | `test_clocks.py` | 29 | PhenoAge against an independent implementation and its placement outside the ranking; coefficient-file handling for Horvath and Hannum; in-sample and possibly in-sample clocks; clocks read from the reference block; no model result changes when that block is present; no embedded methylation weights |
-| `test_runs.py` | 24 | the run folder, background execution, cancellation, recovery, progress that never moves backwards, model bundles, report escaping, reference formulas apart from the ranking, 2.0 reports read correctly, mixed data kinds |
+| `test_runs.py` | 25 | the run folder, background execution, cancellation, recovery, progress that never moves backwards, model bundles, report escaping, reference formulas apart from the ranking, 2.0 reports read correctly, mixed data kinds |
 | `test_shap_consistency.py` | 14 | attributions add up to the prediction minus the base value within a tolerance set by the method, and match closed forms where those exist |
-| `test_api.py` | 13 | the HTTP API over a real socket, security headers, error shapes, and that every module and API path the interface uses exists |
-| `test_cli.py` | 8 | every command, one-line errors, the refusal to bind publicly, the example configurations, `--workers` and `--group-column` |
-| `test_upload.py` | 6 | the CSV upload format and its error messages |
+| `test_api.py` | 18 | the HTTP API over a real socket, security headers, error shapes, ids and follow-up through upload and prediction, and that every module and API path the interface uses exists |
+| `test_cli.py` | 10 | every command, one-line errors, the refusal to bind publicly, the example configurations, `--workers` and `--group-column`, follow-up and prediction ids |
+| `test_upload.py` | 9 | the CSV upload format, its notes and error messages, and that identifiers never become features |
+| `test_csvio.py` | 19 | encodings, separators, decimal commas, thousands separators, and escaping of spreadsheet formulas |
+| `test_report.py` | 4 | the new report sections, old reports still rendering, escaping, too few deaths |
 | `test_notebook.py` | 1 | the quickstart notebook runs cell by cell and its text is true (simulated stamp, skill against the baseline, shuffled-age control, acceleration correlations); against the old 1.0 notebook it fails |
 | `test_paths.py` | 3 | where the data and runs folders live: the environment variables win; a source checkout keeps them next to the code; an installed copy uses the working directory |
 | `test_legacy_paths.py` | 3 | the inherited modules write under `BIOAGE_DATA_DIR`, not into the source tree or the current directory; 1 test skips without `httpx` |
 | `test_repo_hygiene.py` | 22 | no deprecated pandas option, no two files that differ only by case, every relative Markdown link resolves with its exact case |
-| `test_data_leakage.py`, `test_preprocessing.py`, `test_models.py`, `test_metrics.py`, `test_profiler.py` | 5, 3, 5, 2, 2 | inherited tests, updated to the 2.0 interfaces |
+| `test_data_leakage.py`, `test_preprocessing.py`, `test_models.py`, `test_metrics.py`, `test_profiler.py` | 5, 3, 5, 3, 2 | inherited tests, updated to the 2.0 interfaces, plus Holm in `test_metrics.py` |
 | `test_acquisition.py`, `test_network.py` | 38, 1 | inherited layers (23 inherited tests plus 15 new ones that keep downloads and search honest, see below); 1 test in each file skips without `httpx` (the counts here include the skipped ones) |
 | `test_ai_and_integrations.py`, `test_integrations.py`, `test_gnn.py` | skipped | whole files skip without `httpx` or `torch` |
 
@@ -71,6 +77,9 @@ The same check was made for 2.1.1: its suite run against the unchanged 2.1.0 sou
 skips). The 10 are the tests of what 2.1.1 changed: the parser's reference-probe block (4), the dataset's reference block and its
 storage (1), the GEO build that keeps the model matrix identical with or without the clock tables (1), clocks read from the block (1),
 the whole-run check that a planted age-like block changes no model prediction (1), Horvath not ranked on GSE40279 (1), and the GEO search that no longer asks NCBI (1).
+
+For 3.0.0 the suite was run against the unchanged 2.1.1 source: four new test files cannot be imported (their modules did not
+exist), 28 other tests fail, 4 error and 300 pass, with the same 6 skips.
 
 ### Properties checked in `test_protocol.py`
 
@@ -101,6 +110,12 @@ the whole-run check that a planted age-like block changes no model prediction (1
   sign). Two cohorts drawn from the same generator give no warning, and the real numbers from the Windows run (AUC 0.868, albumin
   +0.78) give two. NHANES cohorts on different sides of the documented laboratory change get a third warning that says so, also for
   data sets built by 2.0, and a data set that merely claims another source never does.
+* **Survival statistics.** The Cox likelihood, estimates and variances match a loop-by-loop implementation written for the test,
+  maximised numerically, for Efron and Breslow ties; the published 6-mercaptopurine analysis (Freireich et al., 1963) is
+  reproduced; without ties the score test equals the log-rank test computed from its definition; a planted hazard ratio is
+  recovered; concordance matches a pair-by-pair count and does not depend on the block size; the proportional-hazards test has
+  near-nominal size and detects a reversing effect; the score residuals sum to the gradient, the cluster-robust error matches a
+  jackknife over clusters, and collinear or separated problems are refused. No comparison with R or lifelines has been made.
 * **Parallel permutation null.** One worker and several give identical nulls, for a linear model and for a random forest, with and
   without groups; cancelling and progress reporting work with workers; the number of workers is validated. The quickstart notebook,
   whose stored outputs came from 2.0, reproduces them digit for digit under 2.1.
@@ -291,8 +306,9 @@ built.
 
 * **Reproduction of the real-data run.** The numbers above come from one run on one Windows machine and were not repeated in the
   development workspace (no route to the servers) or anywhere else.
-* **Versions 2.1.0 and 2.1.1 on real data.** The fixes in these releases were tested on simulated data and local stand-in servers.
-  No real series has been rebuilt and scored with them: that includes the reading of clock probes on GSE40279 (and whether the model
+* **Versions 2.1.0 to 3.0.0 on real data.** These releases were tested on simulated data and local stand-in servers. The 3.0
+  analyses (nested selection, subgroups, survival) and the mortality download have never met real files.
+  No real series has been rebuilt and scored since 2.0: that includes the reading of clock probes on GSE40279 (and whether the model
   matrix then equals the one the 2.0 run used), the cohort-shift warnings on real NHANES files, and the speed-up of the parallel
   permutation test on the 200-shuffle GEO run.
 * **Whether Horvath's clock was trained on GSE40279.** Not settled; see [LIMITATIONS.md](LIMITATIONS.md). The clock is reported as

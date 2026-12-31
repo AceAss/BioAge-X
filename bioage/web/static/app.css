@@ -78,6 +78,8 @@ tr.best td{font-weight:600}
 .note.bad{border-color:var(--bad);background:var(--bad-wash);color:var(--bad)}
 .note.info{border-color:var(--accent);background:var(--accent-wash);color:var(--ink)}
 .note b{font-weight:600}
+.note ul{margin:.35rem 0 0;padding-left:1.1rem}
+.note li+li{margin-top:.25rem}
 
 .label{border:1px solid var(--rule-2);padding:10px 14px;font-size:12.5px;min-width:0;background:var(--sheet)}
 .label dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:3px 14px}

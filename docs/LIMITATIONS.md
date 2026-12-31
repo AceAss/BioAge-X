@@ -13,11 +13,13 @@ evidence. It is research software, not a medical device, and nothing it prints i
    Most numbers quoted in [VALIDATION.md](VALIDATION.md) come from simulations. The separate section on real data reports one run
    of version 2.0 on NHANES and GEO that was made on another machine and has not been reproduced.
 2. **Predicting chronological age is not measuring health.** A low error against age says the model can read age from the markers.
-   Whether the residual (age acceleration) predicts mortality, disease or response to an intervention needs outcome data that
-   BioAge-X does not analyse. The best age predictor is not necessarily the best health predictor.
+   The best age predictor is not necessarily the best health predictor. A run can test whether the age gap is associated with death
+   when follow-up is available, but an association in one cohort is not evidence that changing the gap changes anyone's risk, and
+   nothing here looks at disease or response to an intervention.
 3. **Cross-validation estimates are optimistic about new cohorts.** Folds come from one cohort, so site, batch, protocol and ancestry
    effects are shared between train and test. Use *Test on a second cohort*, and read the covariate-shift AUC next to it.
-4. **The reported best model is slightly flattered.** It is chosen on the same out-of-fold predictions that are then reported.
+4. **The reported best model is slightly flattered.** It is chosen on the same out-of-fold predictions that are then reported. The
+   nested-selection line of the report estimates the error without that optimism.
 5. **Bootstrap intervals are narrow on purpose of construction.** They reflect the evaluation sample only, not retraining. Compare
    models with the corrected resampled t-test, and treat differences of a fraction of a year as ties.
 6. **Regression to the mean is expected.** A calibration slope below 1 is normal for age predictors. Raw acceleration then correlates
@@ -30,26 +32,36 @@ evidence. It is research software, not a medical device, and nothing it prints i
 10. **PhenoAge is not a competitor.** It takes chronological age as one of its inputs and was trained on mortality, so its distance
     from age is not an out-of-sample prediction of age. It is shown as a reference formula, outside the ranking. A clock that was
     fitted on the series being scored (Hannum on GSE40279) is in-sample and is not ranked either.
-11. **NHANES cycles are not interchangeable.** The standard biochemistry profile was measured with a different instrument at a
+11. **Mortality follow-up is short, partly synthetic and unweighted.** The public NHANES files follow people to 31 December
+    2019, a few years at most for these cycles, so deaths are few and many reflect illness already present at the examination.
+    NCHS replaced some follow-up times and causes of death with synthetic values. Survey weights are not used, the Cox models
+    adjust only for age and sex (not smoking, weight or diagnoses), and p-values are adjusted across the predictors of one
+    table only. Repeated rows of one person are allowed for only when they share a group value: with fewer than 30 groups the
+    mortality results treat them as independent and say so, and without a group column nothing can know that they belong
+    together.
+12. **NHANES cycles are not interchangeable.** The standard biochemistry profile was measured with a different instrument at a
     different laboratory in 2017-2018 than in 2015-2016. CDC recommends adjusting for this for some analytes (among them albumin and
     alkaline phosphatase) when cycles are compared or combined, and BioAge-X applies no adjustment. In the real run, albumin was 0.78
     standard deviations higher in 2017-2018 and the two cohorts could be told apart with an AUC of 0.87, so part of an
     external-validation result between these cycles is a measurement difference. A pooled 2015-2018 table carries the cycle in its
     metadata for the same reason.
-12. **Interval coverage is not even across ages.** In the real runs the nominal 90% intervals covered 0.90 overall but about 0.84-0.89
+13. **Interval coverage is not even across ages.** In the real runs the nominal 90% intervals covered 0.90 overall but about 0.84-0.89
     of the youngest third and 0.85-0.86 of the oldest third, against 0.97-0.99 in the middle, because one width is used for every age.
 
 ## Not handled
 
-Outcome validation (survival, incidence), longitudinal change and test-retest reliability, sex- or ancestry-specific models,
-methylation batch or cell-composition adjustment, correction for multiple comparisons, nested selection of the best model, and the
-clocks GrimAge and DunedinPACE.
+Disease incidence and other outcomes besides death, cause-specific mortality, survey-weighted estimates, longitudinal change and
+test-retest reliability, sex- or ancestry-specific models, methylation batch or cell-composition adjustment, and the clocks GrimAge
+and DunedinPACE.
 
 ## Not verified in this release
 
 * The **live downloads** of NHANES (CDC) and GEO (NCBI) were never run in the development workspace (no internet access); they were
   tested there against local stand-in servers. They were run once, on Windows 11 with Python 3.12, by the project owner; that run
   is reported in [VALIDATION.md](VALIDATION.md) and has not been reproduced elsewhere.
+* **Version 3.0 has not been run on real data.** Its new analyses (nested selection, subgroups, the Cox models and the mortality
+  linkage) were tested on simulated data and on hand-made files in the NCHS layout; the download of the mortality files from CDC has
+  never been run.
 * The **real GEO run was made before** the clock probes were read: Horvath and Hannum were not scored on it (7 of 353 and 4 of 71
   probes survived the variance filter). Version 2.1.1 reads them into a block that only the clocks use, but no real series has been
   rebuilt and scored with it yet.

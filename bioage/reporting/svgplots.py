@@ -33,7 +33,7 @@ def esc(s) -> str:
 
 def fnum(x, d: int = 1) -> str:
     try:
-        return "n/a" if x is None or not math.isfinite(float(x)) else f"{float(x):.{d}f}"
+        return "n/a" if x is None or not math.isfinite(float(x)) else f"{round(float(x), d) + 0.0:.{d}f}"   # never "-0.00"
     except (TypeError, ValueError):
         return "n/a"
 
@@ -249,3 +249,47 @@ def hbars(rows: Sequence[Dict], *, xlabel: str, title: str, decimals: int = 2, l
                     f'<path d="{_round_right(label_w, cy - 7, w, 14)}" fill="var(--s1)"/>'
                     f'<text x="{label_w + w + 8:.1f}" y="{cy + 4:.1f}" class="t-2">{fnum(r["value"], decimals)}</text>')
     return _svg(W, H, title, body)
+
+
+# --------------------------------------------------------------------------------------------- hazard ratios
+_HR_TICKS = (1.0, 0.1, 0.2, 0.33, 0.5, 0.67, 0.8, 0.9, 1.1, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 7.0, 10.0)   # 1 first: always drawn
+
+
+def hazard_forest(rows: Sequence[Dict], *, title: str = "Hazard ratio of death per standard deviation of age gap") -> str:
+    """Hazard ratios with 95% intervals on a log axis, with a line at 1. rows: {label, value, lo, hi, kind}."""
+    W, ml, mr, mt, pitch = 720, 196, 130, 30, 32
+    H = mt + pitch * len(rows) + 62
+    lo = min([r["lo"] for r in rows] + [1.0]) / 1.08
+    hi = max([r["hi"] for r in rows] + [1.0]) * 1.08
+    lo, hi = max(lo, 0.1), min(hi, 10.0)          # an interval wider than this is drawn to the edge; the numbers are beside it
+    sx = _lin(math.log(lo), math.log(hi), ml, W - mr)
+    x = lambda v: sx(math.log(min(max(v, lo), hi)))
+    body: List[str] = []
+    ticks: List[float] = []
+    for t in _HR_TICKS:
+        if lo <= t <= hi and all(abs(x(t) - x(u)) >= 34 for u in ticks):   # a tick is added only where its label has room
+            ticks.append(t)
+    for t in ticks:
+        body.append(f'<line class="grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{mt - 6}" y2="{H - 58}"/>'
+                    f'<text x="{x(t):.1f}" y="{H - 40}" text-anchor="middle">{t:g}</text>')
+    body.append(f'<line x1="{x(1.0):.1f}" x2="{x(1.0):.1f}" y1="{mt - 6}" y2="{H - 58}" stroke="var(--base)" stroke-width="2"/>'
+                f'<text x="{x(1.0):.1f}" y="{mt - 12}" text-anchor="middle" class="t-2">No association</text>')
+    body.append(f'<text x="{(ml + W - mr) / 2:.0f}" y="{H - 22}" text-anchor="middle" class="t-2">Hazard ratio per SD of age gap (log scale)</text>')
+    body.append(f'<text x="{W - mr + 14}" y="{mt - 12}" class="t-2">HR [95% CI]</text>')
+    colour = {"best": "var(--s1)", "model": "var(--s1)", "clock": "var(--s2)"}
+    for i, r in enumerate(rows):
+        cy = mt + pitch * i + pitch / 2
+        c = colour.get(r.get("kind", "model"), "var(--s1)")
+        weight = "t-b t-ink" if r.get("kind") == "best" else "t-ink"
+        body.append(f'<text x="{ml - 12}" y="{cy + 4:.1f}" text-anchor="end" class="{weight}">{esc(r["label"])}</text>')
+        body.append(f'<line x1="{x(r["lo"]):.1f}" x2="{x(r["hi"]):.1f}" y1="{cy:.1f}" y2="{cy:.1f}" stroke="{c}" stroke-width="2" stroke-linecap="round"/>')
+        body.append(f'<circle cx="{x(r["value"]):.1f}" cy="{cy:.1f}" r="{5.5 if r.get("kind") == "best" else 4.5}" fill="{c}" stroke="var(--page)" stroke-width="2"/>')
+        body.append(f'<text x="{W - mr + 14}" y="{cy + 4:.1f}" class="t-2" style="font-variant-numeric:tabular-nums">'
+                    f'{fnum(r["value"], 2)}  [{fnum(r["lo"], 2)}, {fnum(r["hi"], 2)}]</text>')
+    ly, lx = H - 8, ml
+    for kind, col, text in (("dot", "var(--s1)", "Trained model"), ("dot", "var(--s2)", "Published formula")):
+        if text.startswith("Published") and not any(r.get("kind") == "clock" for r in rows):
+            continue
+        body.append(_legend_item(lx, ly, kind, col, text))
+        lx += 30 + 6.6 * len(text)
+    return _svg(W, H + 6, title, body)

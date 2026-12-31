@@ -69,6 +69,13 @@ _PLAUSIBLE_MEDIAN = {
     "crp_mg_dL": (0.01, 2.0), "lymphocyte_pct": (10.0, 50.0), "mcv_fL": (70.0, 110.0),
     "rdw_pct": (10.0, 18.0), "alp_U_L": (30.0, 200.0), "wbc_10e3_uL": (3.0, 14.0),
 }
+# Single values far outside anything expected in a living adult, in the same units. Much wider than the ranges above, so
+# that real illness is not flagged; a unit mix-up is usually a factor of ten or more and falls outside them.
+HARD_LIMITS = {
+    "albumin_g_L": (8.0, 70.0), "creatinine_umol_L": (10.0, 3000.0), "glucose_mmol_L": (1.0, 60.0),
+    "crp_mg_dL": (0.0, 70.0), "lymphocyte_pct": (1.0, 99.0), "mcv_fL": (50.0, 160.0),
+    "rdw_pct": (8.0, 40.0), "alp_U_L": (5.0, 5000.0), "wbc_10e3_uL": (0.1, 500.0),
+}
 # conventional -> canonical unit
 UNIT_CONVERSIONS: Dict[str, Dict[str, float]] = {
     "albumin_g_L": {"g/dL": 10.0, "g/L": 1.0},
@@ -99,14 +106,16 @@ def check_units(df: pd.DataFrame) -> List[str]:
     for col, (lo, hi) in _PLAUSIBLE_MEDIAN.items():
         if col not in df.columns:
             continue
-        med = float(pd.to_numeric(df[col], errors="coerce").median())
+        values = pd.to_numeric(df[col], errors="coerce")
+        med = float(values.median())
         if not math.isfinite(med):
             continue
         if not (lo <= med <= hi):
             hint = ""
             if col in UNIT_CONVERSIONS:
                 hint = f" Check the unit (expected {'/'.join(k for k, v in UNIT_CONVERSIONS[col].items() if v == 1.0)})."
-            warnings.append(f"{col}: median {med:.3g} is outside the plausible range {lo:g}-{hi:g}.{hint}")
+            what = "value" if values.notna().sum() == 1 else "median"
+            warnings.append(f"{col}: {what} {med:.3g} is outside the plausible range {lo:g}-{hi:g}.{hint}")
     return warnings
 
 

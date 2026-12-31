@@ -68,6 +68,23 @@ def write_nhanes_cycle(root: Path, label: str = "2017-2018", suffix: str = "J", 
     return frames
 
 
+def lmf_line(seqn, eligstat=1, mortstat=None, ucod=None, diabetes=None, hyperten=None, permth_int=None, permth_exm=None) -> str:
+    """One fixed-width record of an NCHS public-use Linked Mortality File (1-based columns, as in NCHS's read-in programs)."""
+    chars = [" "] * 48
+    for (first, last), value in (((1, 6), seqn), ((15, 15), eligstat), ((16, 16), mortstat),
+                                 ((17, 19), None if ucod is None else f"{ucod:03d}"), ((20, 20), diabetes), ((21, 21), hyperten),
+                                 ((43, 45), permth_int), ((46, 48), permth_exm)):
+        if value is not None:
+            chars[first - 1:last] = str(value).rjust(last - first + 1)
+    return "".join(chars)
+
+
+def write_lmf(path: Path, rows: List[dict], eol: str = "\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes("".join(lmf_line(**r) + eol for r in rows).encode("ascii"))
+    return path
+
+
 def write_series_matrix(path: Path, ages: List[object], probes: Dict[str, List[object]],
                         age_key: str = "age (y)", sexes: Optional[List[str]] = None,
                         accession: str = "GSE40279", gz: bool = True, truncate: bool = False) -> Path:
@@ -102,3 +119,35 @@ def write_series_matrix(path: Path, ages: List[object], probes: Dict[str, List[o
         # Bytes, not write_text(): text mode would turn "\n" into "\r\n" on Windows and make the fixture differ by platform.
         Path(path).write_bytes(text.encode("utf-8"))
     return Path(path)
+
+
+def nhanes_dataset(tmp_path, cycles=("2017-2018",)):
+    """An NHANES dataset built from fixture XPT files written under ``<tmp>/data/raw``."""
+    from bioage.data import nhanes
+
+    raw = tmp_path / "data" / "raw"
+    for label in cycles:
+        write_nhanes_cycle(raw, label=label, suffix=nhanes.CYCLES[label].suffix, folder=nhanes.CYCLES[label].folder, n=120)
+    return nhanes.build_dataset(list(cycles), raw)
+
+
+def linkage_rows(ds, cycle: str):
+    """One record per participant of ``cycle``, cycling through the linkage situations."""
+    seqn = ds.meta.loc[ds.meta["cycle"] == cycle, "seqn"].astype(int).tolist()
+    situations = [
+        {"eligstat": 1, "mortstat": 0, "permth_int": 30, "permth_exm": 29},
+        {"eligstat": 1, "mortstat": 1, "ucod": 1, "permth_int": 12, "permth_exm": 11},
+        {"eligstat": 2},                                                       # under 18 at linkage: not eligible
+        {"eligstat": 3},                                                       # insufficient identifying data
+        {"eligstat": 1, "mortstat": 0, "permth_int": 30},                      # interviewed follow-up only
+        None,                                                                  # not in the mortality file at all
+    ]
+    return [dict(situations[i % len(situations)], seqn=s) for i, s in enumerate(seqn) if situations[i % len(situations)]], seqn
+
+
+def serve_mortality(www, ds, cycle="2017-2018"):
+    """Write the mortality file for ``cycle`` where a local HTTP server will serve it; returns its path."""
+    from bioage.data import mortality
+
+    rows, _ = linkage_rows(ds, cycle)
+    return write_lmf(www / mortality.CYCLE_FILES[cycle], rows, eol="\r\n")

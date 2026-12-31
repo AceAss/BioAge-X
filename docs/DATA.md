@@ -16,7 +16,7 @@ BioAge-X separates three kinds of data and says which one you are looking at on 
 | `nhanes_2015_2016` | the same variables for the previous cycle | 4,787 x 9 in the same run |
 | `nhanes_2015_2018` | both cycles pooled; see the note on the laboratory change below | cycle-dependent |
 | `geo_gse40279` | whole-blood 450k methylation (Hannum et al. 2013): the most variable probes, plus the CpGs of any official clock table in `data/reference/` | 656 x 20,000 (the 20,000 highest-variance of 473,034 probes) in the Windows run |
-| `synthetic_clinical` | 800 simulated people, nine biomarkers driven by age and a latent deviation | 800 x 9 |
+| `synthetic_clinical` | 800 simulated people, nine biomarkers driven by age and a latent deviation, with simulated follow-up | 800 x 9 |
 | `synthetic_methylation` | 400 simulated people, 1,200 probes (`cgSIM...` ids, which cannot collide with real Illumina ids) with planted age-associated probes | 400 x 1,200 |
 
 **Status of the real-cohort downloads.** The download code (`bioage/data/fetch.py`, `nhanes.py`, `geo.py`) accepts HTTPS only,
@@ -37,6 +37,12 @@ Only the clocks read that block. A model is trained on the highest-variance prob
 labels, in the case of Hannum from the very samples of GSE40279, and offering them to a model would leak information about those
 labels into its candidate features. The model matrix, and so its fingerprint, is the same with or without the tables. The data set's
 notes say how many clock CpGs were found or that no table was present.
+
+**Mortality follow-up for NHANES.** After fetching a cycle, `bioage outcomes nhanes_2017_2018` downloads the NCHS public-use
+Linked Mortality File for it (from `ftp.cdc.gov`, follow-up to 31 December 2019) and stores time and vital status beside the data
+set; the web app has the same as a button on the Datasets page. A file downloaded by hand can be placed in
+`data/raw/mortality/` under its original name. `BIOAGE_MORTALITY_BASE_URL` points to a mirror. See
+[METHODS.md](METHODS.md), section 14.
 
 **NHANES and the 2017-2018 laboratory change.** CDC documents that the standard biochemistry profile was measured with a different
 instrument at a different laboratory in 2017-2018 than in 2015-2016, and recommends adjusting for it for some analytes (among them
@@ -60,12 +66,13 @@ Web app: **Datasets, Upload**. Command line: `bioage import FILE.csv --name "My 
 
 | Requirement | Detail |
 | --- | --- |
-| Layout | one row per sample; the first row is the header; comma, semicolon or tab separated; UTF-8 |
+| Layout | one row per sample; the first row is the header; separated by commas, semicolons or tabs; decimal commas are read in semicolon and tab files; UTF-8 preferred (UTF-16 and Windows-1252 are recognised and said so) |
 | Age column | required; years, 0 to 120; rows without an age are dropped and counted |
-| Sample id column | optional; must be unique. Without it, ids are generated |
+| Sample id column | optional; must be unique. Without it, a column named `id`, `sample_id`, `SEQN`, `subject_id` or `participant_id` is used if it is unique, else ids are generated. Identifier and row-number columns are never features |
 | Sex column | optional; stored as metadata (`m`/`f`, `male`/`female`) and never used as a feature |
 | Group column | optional; samples that share a value (a person with repeated visits, a family) are never split between train and test |
-| Features | every other numeric column. At least two. Non-numeric columns are ignored and listed |
+| Features | every other numeric column. At least two. Mostly non-numeric columns are ignored and listed; single non-numeric cells (such as `<0.1`) are treated as missing and counted |
+| Follow-up | optional: a time column (months or years from sampling) and a death column (1/0, yes/no or dead/alive), to test age gaps against death |
 | Size limits | 100 MB, 200,000 rows, 50,000 columns, at least 20 samples |
 | Data type | `clinical` or `methylation`; if you do not say, it is inferred from the shape and value range, and the report says it was inferred |
 
@@ -78,7 +85,7 @@ stops the run with the reason shown.
 `$BIOAGE_DATA_DIR` (default `./data`):
 
 * `datasets/<id>/`: `X.npz` (features and ages, stored in binary so a reload is bit-for-bit identical), `meta.csv`, `axes.json`,
-  and `dataset.json` (name, modality, provenance, feature groups and units, summary)
+  `outcomes.csv` when there is follow-up, and `dataset.json` (name, modality, provenance, feature groups and units, summary)
 * `raw/`: provider downloads and `manifest.json`
 * `reference/`: coefficient tables you place there (see `data/reference/README.md`)
 

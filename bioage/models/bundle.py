@@ -67,6 +67,8 @@ class ModelBundle:
             outside += ((v < lo) | (v > hi)).astype(int)
         out["n_features_outside_training_range"] = outside
         out["n_features_missing"] = X.isna().sum(axis=1).to_numpy()
+        out["n_implausible_inputs"] = sum(self._implausible(X).values(), np.zeros(len(X), dtype=int))
+        out["plausible_prediction"] = (pred >= 0) & (pred <= 130)
         if chronological_age is not None:
             age = np.asarray(chronological_age, dtype=float).ravel()
             if age.shape[0] != len(out):
@@ -76,10 +78,50 @@ class ModelBundle:
             out["acceleration_residual"] = pred - (self.calibration["intercept"] + self.calibration["slope"] * age)
         return out
 
+    def _implausible(self, X: pd.DataFrame) -> Dict[str, np.ndarray]:
+        """For each feature that has a physical limit: which rows are beyond it.
+
+        Clinical chemistry uses wide per-value limits; a model trained on methylation beta values (all in 0 to 1) flags
+        anything outside 0 to 1.
+        """
+        if self.modality == "clinical":
+            from bioage.benchmarks.clocks import HARD_LIMITS
+            limits = {c: HARD_LIMITS[c] for c in X.columns if c in HARD_LIMITS}
+        else:
+            rng = self.training["feature_ranges"]
+            beta = all(rng[c]["min"] >= 0 and rng[c]["max"] <= 1 for c in self.feature_names)
+            limits = {c: (0.0, 1.0) for c in X.columns} if beta else {}
+        if not limits:
+            return {}
+        names = list(limits)
+        v = X[names].to_numpy(dtype=float)  # one block, so that wide methylation tables stay quick
+        lo, hi = np.array([limits[c] for c in names], dtype=float).T
+        bad = (v < lo) | (v > hi)  # a missing value compares as False
+        return {names[j]: bad[:, j] for j in np.flatnonzero(bad.any(axis=0))}
+
     def check_inputs(self, rows: pd.DataFrame) -> List[str]:
-        """Human-readable warnings about the supplied rows (units, missing values, out-of-range values)."""
+        """Human-readable warnings about the supplied rows (units, missing values, impossible values)."""
         warns: List[str] = []
-        X = rows[[c for c in self.feature_names if c in rows.columns]].apply(pd.to_numeric, errors="coerce")
+        used = [c for c in self.feature_names if c in rows.columns]
+        X = rows[used].apply(pd.to_numeric, errors="coerce")
+        text_cells, example = 0, ""
+        for c in used:
+            if pd.api.types.is_numeric_dtype(rows[c]):
+                continue
+            bad = rows[c].notna() & (rows[c].astype(str).str.strip() != "") & X[c].isna()
+            if bad.any():
+                text_cells += int(bad.sum())
+                example = example or f"{str(rows[c][bad].iloc[0])[:12]!r} in {c}"
+        if text_cells:
+            warns.append(f"{text_cells} cell(s) are not numbers (for example {example}) and are treated as missing.")
+        implausible = self._implausible(X)
+        if implausible:
+            c, bad = next(iter(implausible.items()))
+            count = int(sum(int(m.sum()) for m in implausible.values()))
+            unit = self.feature_units.get(c, "")
+            warns.append(f"{count} value(s) are far outside anything expected in these units (for example {c} = "
+                         f"{float(X[c].to_numpy()[bad][0]):g}{' ' + unit if unit else ''}). Check the units: "
+                         "predictions for those rows should not be trusted.")
         if self.modality == "clinical":
             from bioage.benchmarks.clocks import check_units
             try:

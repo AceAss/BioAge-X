@@ -44,11 +44,12 @@ you pass `--allow-remote`, and if you do, put your own authentication in front o
 
 | Method and path | Body or parameters | Returns |
 | --- | --- | --- |
-| `GET /api/datasets` | | local datasets with summary, provenance, fingerprint, missingness and feature groups; a methylation series built with clock tables also reports `n_reference_features`, the CpGs that only the clocks read |
+| `GET /api/datasets` | | local datasets with summary, provenance, fingerprint, missingness and feature groups; `outcomes` summarises follow-up when there is some and `mortality_linkable` says whether NHANES mortality can be linked; a methylation series built with clock tables also reports `n_reference_features`, the CpGs that only the clocks read |
 | `GET /api/datasets/{id}` | | the summary, the first 300 feature names, the total number of features, and units |
 | `POST /api/datasets/build` | `{source_id, refresh?}` | **202** and a job `{job_id, state, message, fraction, error, dataset_id}`. A second request for a source that is already building returns the same job |
 | `GET /api/jobs/{job_id}` | | the same job record; `state` is `queued`, `running`, `completed` or `failed` |
-| `POST /api/datasets/upload` | multipart: `file` and `name`; optional `age_column` (default `age`), `id_column`, `sex_column`, `group_column`, `modality` | **201** `{dataset}` |
+| `POST /api/datasets/upload` | multipart: `file` and `name`; optional `age_column` (default `age`), `id_column`, `sex_column`, `group_column`, `modality`, `followup_column`, `event_column`, `followup_unit` (`months` or `years`) | **201** `{dataset}` |
+| `POST /api/datasets/{id}/outcomes` | none, or `{refresh?}` | **202** and a job that links NCHS mortality follow-up to a downloaded NHANES data set; 400 `not_linkable` for other data |
 | `DELETE /api/datasets/{id}` | | `{deleted}` |
 | `POST /api/audit` | `{dataset_id}` | the pre-flight audit: `ok` and a list of findings with severities |
 
@@ -72,7 +73,7 @@ in [DATA.md](DATA.md).
   "dataset_id": "synthetic_clinical",
   "kind": "validation",
   "config": {"n_splits": 5, "n_repeats": 3, "seed": 0, "models": ["ridge", "elasticnet"],
-             "permutation_runs": 20, "stress": true, "ablation": false},
+             "permutation_runs": 20, "stress": true, "ablation": false, "outcome": "mortality"},
   "label": "first look"
 }
 ```
@@ -82,7 +83,11 @@ in [DATA.md](DATA.md).
 * `config` is the validation configuration; unknown keys and out-of-range values are rejected with the key named. `GET /api/models`
   lists the defaults and [METHODS.md](METHODS.md) explains each field. Two fields are worth knowing: `group_column` (a metadata column
   whose values are never split between train and test) and `permutation_workers` (1 to 64; the processes for the permutation test,
-  default up to 8; it changes how long the run takes, not its result).
+  default up to 8; it changes how long the run takes, not its result). `outcome: "mortality"` needs a data set with follow-up.
+  `nested_selection` (default true) with `inner_splits` (default 3) repeats the choice of model inside every training fold. An
+  unknown model name is refused.
+* The report schema is `bioage-validation/2`: version 3.0 added `nested_selection`, `subgroups`, `outcomes` and Holm-adjusted
+  p-values; external reports (`bioage-external/1`) gained `outcomes`.
 * The `summary.data_kind` of a run is `real`, `synthetic`, `upload` or `mixed`. An external run whose two cohorts are not of the same
   kind is `mixed`. The report of an external run carries a list of plain-language `warnings`, among them: test ages outside the
   training range, a cohort-shift AUC of 0.70 or more, a marker whose cohort means differ by 0.5 standard deviations or more
@@ -113,14 +118,16 @@ in `data_note`.
 
 | Method and path | Body | Returns |
 | --- | --- | --- |
-| `POST /api/runs/{id}/predict` | `{rows: [{feature: value, ...}], ages?: [..]}` with at most 5,000 rows | `{model, warnings, data_note, predictions}` |
-| `POST /api/runs/{id}/predict-csv` | multipart: `file` (at most 20 MB) and optional `age_column` | the same shape |
+| `POST /api/runs/{id}/predict` | `{rows: [{feature: value, ...}], ages?: [..]}` with at most 5,000 rows; `ages` has one number from 0 to 120, or null, per row | `{model, warnings, data_note, predictions}` |
+| `POST /api/runs/{id}/predict-csv` | multipart: `file` (at most 20 MB), optional `id_column` and `age_column` (found automatically when named `id`, `sample_id`, `SEQN` and `age`) | the same shape, plus `id_column` |
 | `POST /api/runs/{id}/explain` | `{row: {feature: value, ...}}` | `{local, notes}`: the largest contributions to this one prediction, with the method used |
 
 Each prediction has `predicted_age`, `lower` and `upper` (the interval from held-out residuals, with the level in
-`model.interval_alpha`), `n_features_outside_training_range` and `n_features_missing`. With ages supplied it also has
-`acceleration_raw` and `acceleration_residual`. `warnings` lists columns whose median lies outside the plausible adult range for their unit (for example glucose entered in mg/dL
-where mmol/L is expected) and how many missing values were replaced by training medians.
+`model.interval_alpha`), `n_features_outside_training_range`, `n_features_missing`, `n_implausible_inputs` and
+`plausible_prediction`, and `id` when the rows or the file carry one. With ages supplied it also has `acceleration_raw` and
+`acceleration_residual` (null for a row without an age). `warnings` says how the file was read, how many cells were not numbers,
+which values cannot be right in the model's units, which columns have a median outside the plausible adult range, and how many
+missing values were replaced by training medians.
 
 ### Interface files
 

@@ -11,9 +11,12 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from bioage.evaluation.stats import group_codes
+
 TARGET_LIKE_NAMES = {"age", "chronological_age", "chron_age", "age_years", "true_age_acceleration",
                      "age_acceleration", "biological_age", "dnam_age", "pred_age", "predicted_age"}
 _TOKEN = re.compile(r"[^a-z0-9]+")
+_FOLLOW_UP_HINTS = ("mortstat", "permth", "ucod", "eligstat", "deceased", "death", "died", "follow_up", "followup")
 
 
 def _tokens(name: str) -> List[str]:
@@ -34,6 +37,9 @@ class DataLeakageDetector:
                 issues.append(f"CRITICAL: feature '{col}' looks like the target or a quantity derived from it.")
             elif "age" in _tokens(low) and low not in TARGET_LIKE_NAMES:
                 issues.append(f"WARNING: feature '{col}' has 'age' in its name; confirm it is not derived from the target.")
+            elif any(h in low for h in _FOLLOW_UP_HINTS):
+                issues.append(f"WARNING: feature '{col}' looks like follow-up or death information, which should not be a predictor; "
+                              "give it as the follow-up or event column instead.")
         yv = np.asarray(y, dtype=float)
         for col in X.columns:
             if not pd.api.types.is_numeric_dtype(X[col]):
@@ -108,6 +114,15 @@ def audit_dataset(ds, *, n_splits: int = 5, group_column: Optional[str] = None) 
 
     if group_column is not None and group_column not in ds.meta.columns:
         found.append(_finding("critical", "missing_group_column", f"Group column '{group_column}' is not in the sample metadata."))
+    elif group_column is not None:
+        n_groups = ds.meta[group_column].astype(str).nunique()
+        if n_groups < n_splits:
+            found.append(_finding("critical", "too_few_groups", f"Group column '{group_column}' has {n_groups} different value(s), "
+                                  f"fewer than the {n_splits} folds. Use fewer folds, or a finer grouping."))
+    elif "group" in ds.meta.columns and group_codes(ds.meta["group"].to_numpy()) is not None:
+        found.append(_finding("warning", "unused_group_column", "Some rows share a value in the 'group' column, but the folds do not "
+                              "keep them together, so one person could be in both training and test. Run with --group-column group "
+                              "(in the web form, tick the box)."))
 
     if ds.modality == "clinical":
         from bioage.benchmarks.clocks import check_units

@@ -1,5 +1,63 @@
 # Changelog
 
+## 3.0.0
+
+Version 3.0 asks the question that age-prediction error cannot answer, whether the age gap matters, and measures the optimism of
+picking the best model. It also fixes several ways an ordinary spreadsheet file could be read wrongly without any warning. The new
+analyses have been run on simulated data and local stand-ins only, never on real files.
+
+### Added
+
+* **Age gap and death.** With follow-up, a run can test each model's residual age gap (and PhenoAge's) against mortality: Cox models
+  of age, age squared and sex with and without the gap, hazard ratios per standard deviation and per 5 years, Holm-adjusted
+  likelihood-ratio tests, Harrell's C with a bootstrap interval for the change, and a proportional-hazards test. Fewer than 10 deaths
+  give no hazard ratio; thin data and short follow-up are flagged. Reports and the web page show a hazard-ratio figure. Rows that
+  share a group value (repeated examinations) get cluster-robust errors when there are 30 or more groups.
+* **NHANES linked mortality.** `bioage outcomes <dataset>` (or a button on the Datasets page) downloads the NCHS public-use Linked
+  Mortality File of each cycle and links it. Uploads can name follow-up time and death columns; the simulator now generates follow-up.
+* **Nested model selection** (on by default with two or more models): the choice is repeated inside every training fold, and the report
+  gives the error of the whole procedure, how often each model won, and the optimism of the best model's figure.
+* **Subgroups.** Error, age-adjusted gap, skill and interval coverage of the best model by sex, ethnicity, cycle, batch, plate, site and
+  other recorded groups.
+* **Holm-adjusted p-values** for the comparisons of the best model with the others.
+* **Audit** findings for fewer groups than folds, and for a `group` column that the folds ignore.
+* **Reading files.** UTF-8, UTF-16 and Windows-1252; commas, semicolons or tabs; decimal commas; Excel's `sep=` line; a clear message
+  for Excel workbooks and binary files. Every guess that changes how values are read is reported.
+* **Prediction.** The id column is carried into the results (`bioage predict --id-column`, the web form, `id` in JSON rows), and each
+  prediction says how many inputs cannot be right (`n_implausible_inputs`) and whether the age is possible (`plausible_prediction`).
+
+### Changed (may affect scripts)
+
+* The report schema is now `bioage-validation/2` (only additions: `nested_selection`, `subgroups`, `outcomes`, Holm fields).
+* `bioage predict` writes a first column with the id (or `row`), and two new columns; `--age-column` defaults to finding `age`.
+* Columns named `id`, `sample_id`, `SEQN`, `subject_id` or `participant_id`, pandas index columns and row numbers are **no longer used
+  as predictors** in uploads. A model that used one before will differ; that column should never have been a predictor.
+* `predict` requests with `ages` need one number from 0 to 120, or null, per row. A blank age no longer removes age acceleration for
+  every row, only for that one.
+* An unknown model name is refused when the run is requested rather than after it starts.
+* With a group column, bootstrap intervals, model comparisons and the permutation null now respect the groups. Before, they treated
+  every row as independent, which made them too optimistic for repeated examinations. Without a group column, results are unchanged.
+* The web form no longer ticks "keep groups together" by itself for a public study, where a `group` column usually marks cases and
+  controls rather than people.
+* Text in prediction files that a spreadsheet would run as a formula is prefixed with an apostrophe.
+
+### Fixed
+
+* A semicolon file with decimal commas could be read with every number as text. One cell such as `<0,1` made its whole column text.
+  Single non-numeric cells are now counted and reported instead.
+* Without a sample id column, an identifier or row number in the file became a predictor, and in a file sorted by age that alone could
+  predict age.
+* Unrecognised sex codes, PhenoAge columns that were ignored or spelled differently, and values in the wrong unit are reported at upload.
+* Rebuilding a dataset deleted the old copy before moving the new one into place, so a failure there (a file held open on Windows)
+  could lose it or leave it half removed. The old copy is now set aside and restored if the move fails.
+* An upload just over the 100 MB limit was refused with status 400 instead of 413.
+
+### Known gaps
+
+The mortality download has never been run against CDC's server, and no 3.0 analysis has seen real data. The Cox model has been checked
+against independent references written for the tests and a published analysis, not against R or lifelines. Mortality follow-up in the
+public files is short and partly synthetic (see [docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
+
 ## 2.1.1
 
 Version 2.1.1 corrects a design error in 2.1.0. **Do not use 2.1.0 on real data.** The error was in the 2.1.0 change that let the

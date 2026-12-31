@@ -157,6 +157,41 @@ export function forest(rows, baseline) {
   return root(W, H + 6, "Mean absolute error by method, with 95% intervals", kids);
 }
 
+// ----------------------------------------------------------------------------------------- hazard ratios
+const HR_TICKS = [1, 0.1, 0.2, 0.33, 0.5, 0.67, 0.8, 0.9, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 7, 10];   // the same list as the printable report
+// Hazard ratios with 95% intervals on a log scale, with a line at 1 (no association). 1 is always a tick; the rest
+// are added only where their labels have room.
+export function hazardForest(rows) {
+  const W = colWidth(), nar = W < NARROW;
+  const ml = nar ? 120 : 196, mr = nar ? 44 : 150, mt = 30, pitch = nar ? 40 : 32;
+  const items = [["dot", "var(--s1)", "Trained model", rows.some((r) => r.kind !== "clock")], ["dot", "var(--s2)", "Published formula", rows.some((r) => r.kind === "clock")]].filter((it) => it[3]);
+  const lx0 = nar ? 4 : ml, placed = []; let lx = lx0, ln = 0;
+  for (const it of items) { const w = 30 + 6.6 * it[2].length; if (lx > lx0 && lx + w > W - 4) { lx = lx0; ln++; } placed.push([lx, ln, it]); lx += w; }
+  const xl = nar ? wrap("Hazard ratio per SD of age gap (log scale)", fitN(W - 16)) : ["Hazard ratio per SD of age gap (log scale)"];
+  const Hb = mt + pitch * rows.length + 62 + 14 * (xl.length - 1), H = Hb + 18 * ln;
+  const lo = Math.max(0.1, Math.min(1, ...rows.map((r) => r.lo)) / 1.08), hi = Math.min(10, Math.max(1, ...rows.map((r) => r.hi)) * 1.08);
+  const scale = lin(Math.log(lo), Math.log(hi), ml, W - mr), sx = (v) => scale(Math.log(Math.min(Math.max(v, lo), hi)));
+  const ticks = [], kids = [], axisY = Hb - 58 - 14 * (xl.length - 1);
+  for (const t of HR_TICKS) if (t >= lo && t <= hi && ticks.every((u) => Math.abs(sx(t) - sx(u)) >= 34)) ticks.push(t);
+  for (const t of ticks) kids.push(s("line", { class: "grid", x1: sx(t), x2: sx(t), y1: mt - 6, y2: axisY }), s("text", { x: sx(t), y: axisY + 18, "text-anchor": "middle" }, String(t)));
+  kids.push(s("line", { x1: sx(1), x2: sx(1), y1: mt - 6, y2: axisY, stroke: "var(--base)", "stroke-width": 2 }), s("text", { x: sx(1), y: mt - 12, "text-anchor": "middle", class: "t-2 halo" }, "No association"));
+  xl.forEach((line, k) => kids.push(s("text", { x: nar ? W / 2 : (ml + W - mr) / 2, y: axisY + 36 + 14 * k, "text-anchor": "middle", class: "t-2" }, line)));
+  if (!nar) kids.push(s("text", { x: W - mr + 14, y: mt - 12, class: "t-2" }, "HR [95% CI]"));
+  const colour = { best: "var(--s1)", model: "var(--s1)", clock: "var(--s2)" };
+  rows.forEach((r, i) => {
+    const cy = mt + pitch * i + pitch / 2, c = colour[r.kind] || "var(--s1)";
+    kids.push(lines(nar ? wrap(r.label, fitN(ml - 12)) : [r.label], ml - 12, cy, "end", `t-ink${r.kind === "best" ? " t-b" : ""}`),
+      s("line", { x1: sx(r.lo), x2: sx(r.hi), y1: cy, y2: cy, stroke: c, "stroke-width": 2, "stroke-linecap": "round" }),
+      s("circle", { cx: sx(r.value), cy, r: r.kind === "best" ? 5.5 : 4.5, fill: c, stroke: "var(--page)", "stroke-width": 2 }),
+      s("text", { x: W - mr + (nar ? 8 : 14), y: cy + 4, class: "t-2", style: "font-variant-numeric:tabular-nums" }, fmt.num(r.value, 2) + (nar ? "" : `  [${fmt.num(r.lo, 2)}, ${fmt.num(r.hi, 2)}]`)));
+    const hit = s("rect", { class: "hit", x: 0, y: cy - pitch / 2, width: W, height: pitch });
+    attachTip(hit, [r.label, `Hazard ratio ${fmt.num(r.value, 2)} per SD`, `95% interval ${fmt.num(r.lo, 2)} to ${fmt.num(r.hi, 2)}`, ...(r.tip || [])]);
+    kids.push(hit);
+  });
+  if (items.length > 1) for (const [x, line, [kind, col, text]] of placed) kids.push(legendItem(x, Hb - 8 + 18 * line, kind, col, text));
+  return root(W, H + 6, "Hazard ratio of death per standard deviation of age gap, with 95% intervals", kids);
+}
+
 // ---------------------------------------------------------------------------------------------- scatter
 export function scatter(y, p, { sampleIds = null, pointLabel = "Sample (out-of-fold prediction)" } = {}) {
   const W = colWidth(640), nar = W < NARROW;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from sklearn.model_selection import KFold, cross_val_predict
 
 from bioage.data.schema import KIND_SYNTHETIC, Dataset, Provenance
 from bioage.data.synthetic import simulate_clinical, simulate_methylation
+from bioage.evaluation import protocol
 from bioage.evaluation import stats as st
 from bioage.evaluation.external import external_validation
 from bioage.evaluation.leakage import DataLeakageDetector, audit_dataset
@@ -265,7 +267,7 @@ class TestStatisticalBehaviour:
 
     def test_report_is_strict_json(self, clinical_run):
         json.dumps(clinical_run.report, allow_nan=False)
-        assert clinical_run.report["schema"] == "bioage-validation/1"
+        assert clinical_run.report["schema"] == "bioage-validation/2"
         assert clinical_run.report["dataset"]["provenance"]["kind"] == "synthetic"
 
 
@@ -413,6 +415,89 @@ class TestBehaviour:
         assert {"alpha", "l1_ratio", "n_nonzero"} <= set(o["hyperparameters"])
 
 
+# ============================================================================ choosing the best model, and follow-up
+class TestNestedSelection:
+    def test_each_fold_takes_one_candidates_prediction_and_the_counts_add_up(self, clinical):
+        res = run_validation(clinical, ValidationConfig(models=["ridge", "random_forest"], n_repeats=1, n_bootstrap=50,
+                                                        reference_clocks=False))
+        nested = res.report["nested_selection"]
+        assert sum(nested["selected_counts"].values()) == nested["n_choices"] == 5
+        oof = res.oof
+        for _, te in res.splits[0]:
+            fold = oof.iloc[te]
+            assert any(np.allclose(fold["nested_selection__pred"], fold[f"{m}__pred"]) for m in ("ridge", "random_forest"))
+        best = res.report["models"][res.best_model]["metrics"]["mae"]["mean"]
+        assert nested["optimism_mae"] == pytest.approx(nested["metrics"]["mae"]["mean"] - best)
+        lo, hi = nested["metrics"]["mae"]["ci95"]
+        assert lo <= nested["metrics"]["mae"]["mean"] <= hi
+
+    def test_the_choice_for_a_fold_never_sees_that_fold(self, clinical):
+        from bioage.evaluation.protocol import _nested_selection
+        X, y = clinical.X, clinical.y.to_numpy(dtype=float)
+        cfg = ValidationConfig(models=["ridge", "random_forest"], n_repeats=1)
+        protos = {m: zoo.build_pipeline(m, prep_kwargs=zoo.default_prep_kwargs("clinical", X.columns)) for m in cfg.models}
+        splits = [make_splits(y, cfg.n_splits, 0)]
+        oofs = {m: [np.zeros(y.size)] for m in cfg.models}
+
+        def chosen(target):
+            return _nested_selection(X, target, None, splits, cfg.models, protos, oofs, cfg, lambda *a: None, 0.0, None)[1]
+
+        changed = y.copy()
+        held_out = splits[0][0][1]
+        changed[held_out] = 100.0 - changed[held_out]        # scramble the ages of the first held-out fold only
+        assert chosen(changed)[0] == chosen(y)[0]
+
+    def test_it_says_why_it_was_not_run(self, clinical):
+        one = run_validation(clinical, ValidationConfig(models=["ridge"], n_repeats=1, n_bootstrap=0, reference_clocks=False))
+        off = run_validation(clinical, ValidationConfig(models=["ridge", "elasticnet"], n_repeats=1, n_bootstrap=0,
+                                                        reference_clocks=False, nested_selection=False))
+        assert "one model" in one.report["nested_selection"]["skipped"]
+        assert "turned off" in off.report["nested_selection"]["skipped"]
+        assert "nested_selection__pred" not in off.oof.columns
+
+    def test_comparisons_with_the_best_model_are_holm_adjusted(self, clinical_run):
+        rows = clinical_run.report["comparisons"]
+        assert len(rows) == 2
+        for c in rows:
+            assert c["corrected_t_test"]["p_value_holm"] >= c["corrected_t_test"]["p_value"]
+            assert c["paired_oof"]["wilcoxon_p_holm"] >= c["paired_oof"]["wilcoxon_p"]
+
+    def test_the_best_models_subgroups_are_reported(self, clinical_run, clinical):
+        sub = clinical_run.report["subgroups"]
+        assert sub["model"] == clinical_run.best_model
+        sex = next(c for c in sub["columns"] if c["column"] == "sex")
+        assert sum(r["n"] for r in sex["levels"]) == clinical.n_samples
+        assert all({"mae", "gap_mean", "coverage", "skill"} <= set(r) for r in sex["levels"])
+
+
+class TestFollowUp:
+    def test_an_outcome_without_follow_up_fails_before_anything_is_trained(self, clinical):
+        seen = []
+        with pytest.raises(ValueError, match="no follow-up"):
+            run_validation(replace(clinical, outcomes=None), ValidationConfig(outcome="mortality"),
+                           progress=lambda *a: seen.append(a))
+        assert seen == []
+
+    def test_every_model_and_phenoage_are_tested_against_death(self, clinical):
+        res = run_validation(clinical, ValidationConfig(models=["ridge", "elasticnet"], n_repeats=1, n_bootstrap=50,
+                                                        outcome="mortality"))
+        out = res.report["outcomes"]
+        assert out["status"] == "ok" and out["outcome"]["type"] == "simulated"
+        rows = {r["predictor"]: r for r in out["results"]}
+        assert set(rows) == {"ridge", "elasticnet", "phenoage"} and rows["phenoage"]["kind"] == "reference"
+        assert all(r["status"] == "ok" and r["p_holm"] >= r["p_lr"] for r in rows.values())
+        json.dumps(res.report, allow_nan=False)
+
+    def test_without_the_option_no_outcome_is_analysed(self, clinical_run):
+        assert clinical_run.report["outcomes"] is None
+
+    def test_configuration_is_checked_up_front(self):
+        for bad, message in (({"outcome": "frailty"}, "outcome"), ({"inner_splits": 1}, "inner_splits"),
+                             ({"models": ["nope"]}, "Unknown model"), ({"models": "ridge"}, "list")):
+            with pytest.raises(ValueError, match=message):
+                ValidationConfig.from_dict(bad)
+
+
 # ======================================================================== external validation
 class TestExternalValidation:
     def test_transfer_between_cohorts_and_shift_diagnostics(self):
@@ -471,3 +556,43 @@ class TestExternalValidation:
         assert out["age_range"]["test"][1] <= 35
         with pytest.raises(ValueError, match="modalities"):
             external_validation(a, simulate_methylation(n=60, p=100, n_informative=5), "ridge")
+
+
+class TestGroupedRows:
+    """Repeated examinations of one person must not be treated as independent anywhere."""
+
+    def test_the_bootstrap_draws_whole_groups(self):
+        rng = np.random.default_rng(0)
+        y = rng.uniform(20, 80, 120)
+        err = rng.normal(0, 5, 120)
+        rows = st.bootstrap_ci(y, y + err, metrics=("mae",), n_boot=600)["mae"]
+        copies = st.bootstrap_ci(np.tile(y, 5), np.tile(y + err, 5), metrics=("mae",), n_boot=600, groups=np.tile(np.arange(120), 5))["mae"]
+        naive = st.bootstrap_ci(np.tile(y, 5), np.tile(y + err, 5), metrics=("mae",), n_boot=600)["mae"]
+        width = lambda ci: ci[1] - ci[0]
+        assert width(copies) == pytest.approx(width(rows), rel=0.15) and width(naive) < 0.6 * width(copies)
+        assert st.group_codes(["a", "b", None, "nan", ""]) is None          # missing values never form one big group
+        assert st.group_codes(["a", "b", "a"]).tolist() == [0, 1, 0]
+
+    def test_permuted_ages_move_between_groups_and_keep_offsets(self):
+        codes = np.repeat(np.arange(30), 3)
+        y = np.repeat(np.linspace(30, 70, 30), 3) + np.tile([0.0, 2.0, 4.0], 30)
+        shuffled = protocol._permuted_ages(y, codes, np.random.default_rng(1))
+        np.testing.assert_allclose(np.diff(shuffled.reshape(30, 3), axis=1), np.diff(y.reshape(30, 3), axis=1))
+        np.testing.assert_allclose(np.sort(shuffled.reshape(30, 3)[:, 0]), np.sort(y.reshape(30, 3)[:, 0]))
+        assert not np.allclose(shuffled, y)
+
+    def test_too_few_groups_skip_nested_selection_instead_of_failing(self):
+        ds = simulate_clinical(n=120, seed=1)
+        ds = replace(ds, meta=ds.meta.assign(group=[f"g{i % 2}" for i in range(ds.n_samples)]))
+        res = run_validation(ds, ValidationConfig(models=["ridge", "elasticnet"], n_splits=2, n_repeats=1, n_bootstrap=0,
+                                                  permutation_runs=0, stress=False, ablation=False, reference_clocks=False,
+                                                  group_column="group"))
+        assert "at least two groups" in res.report["nested_selection"]["skipped"]
+
+    def test_the_audit_names_group_problems(self):
+        ds = simulate_clinical(n=120, seed=1)
+        shared = replace(ds, meta=ds.meta.assign(group=[f"g{i % 3}" for i in range(ds.n_samples)]))
+        codes = lambda audit: {f["code"] for f in audit["findings"]}
+        assert "unused_group_column" in codes(audit_dataset(shared, n_splits=5))
+        assert "too_few_groups" in codes(audit_dataset(shared, n_splits=5, group_column="group"))
+        assert not codes(audit_dataset(ds, n_splits=5)) & {"unused_group_column", "too_few_groups"}

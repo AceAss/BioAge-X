@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from bioage.evaluation.metrics import evaluate_predictions
 from bioage.evaluation.acceleration import compute_age_acceleration, summarize_acceleration_cohort
@@ -32,3 +33,10 @@ def test_age_acceleration_computation():
     assert summary["decelerated_count"] == 1
     assert summary["synchronous_count"] == 1
     assert "disclaimer" in summary
+
+
+def test_holm_adjustment_matches_a_worked_example_and_ignores_missing_values():
+    from bioage.evaluation.stats import holm_adjust
+    assert holm_adjust([0.01, 0.04, 0.03, 0.005]) == pytest.approx([0.03, 0.06, 0.06, 0.02])
+    assert holm_adjust([0.01, None, float("nan"), 0.04]) == [pytest.approx(0.02), None, None, pytest.approx(0.04)]
+    assert holm_adjust([0.9, 0.8]) == [1.0, 1.0] and holm_adjust([]) == []

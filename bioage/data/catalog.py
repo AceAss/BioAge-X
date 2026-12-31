@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bioage import paths
 from bioage.data import geo as geo_mod
+from bioage.data import mortality as mortality_mod
 from bioage.data import nhanes as nhanes_mod
 from bioage.data.fetch import Progress, fetch_to_raw, validate_gzip
 from bioage.data.schema import KIND_REAL, KIND_SYNTHETIC, Dataset, Provenance
@@ -122,8 +123,9 @@ def list_datasets() -> List[Dict[str, Any]]:
             "created_at": info.get("created_at"), "description": info.get("description", ""),
             "provenance": info["provenance"], "fingerprint": s.get("fingerprint"),
             "missingness": s.get("missingness"), "feature_groups": s.get("feature_groups"),
-            "sex": s.get("sex"), "meta_columns": s.get("meta_columns"),
+            "sex": s.get("sex"), "meta_columns": s.get("meta_columns"), "outcomes": s.get("outcomes"),
         })
+        out[-1]["mortality_linkable"] = mortality_mod.listed_as_linkable(out[-1])
     return out
 
 
@@ -135,6 +137,26 @@ def list_sources() -> List[Dict[str, Any]]:
         row["status"] = "ready" if spec.id in have else "not_downloaded" if spec.needs_network else "not_generated"
         rows.append(row)
     return rows
+
+
+def link_mortality(ds_id: str, *, refresh: bool = False, progress: Optional[Progress] = None) -> Dataset:
+    """Link NCHS mortality follow-up to a saved NHANES dataset (downloading the files if needed) and save it."""
+    ds = mortality_mod.attach_mortality(load_dataset(ds_id), paths.raw_dir(), refresh=refresh, progress=progress)
+    save_dataset(ds)
+    return ds
+
+
+def _keep_follow_up(ds: Dataset) -> Dataset:
+    """A rebuild of identical data keeps the follow-up that was linked to it earlier."""
+    if ds.outcomes is not None:
+        return ds
+    try:
+        old = load_dataset(ds.id)
+    except (FileNotFoundError, ValueError, OSError, KeyError):
+        return ds
+    if old.outcomes is None or old.fingerprint() != ds.fingerprint():
+        return ds
+    return replace(ds, outcomes=old.outcomes, outcome_info=old.outcome_info)
 
 
 # ---------------------------------------------------------------- GEO helpers
@@ -242,5 +264,6 @@ def build_source(
     else:  # pragma: no cover - guarded by SOURCES
         raise KeyError(source_id)
     if save:
+        ds = _keep_follow_up(ds)
         save_dataset(ds)
     return ds

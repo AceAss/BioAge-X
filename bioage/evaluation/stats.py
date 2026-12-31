@@ -11,15 +11,16 @@ Conventions used throughout BioAge-X
 * Raw age acceleration (predicted - chronological) is mechanically correlated with age whenever
   the slope is not one. ``residual_acceleration`` removes that dependence and is what should be
   compared across people and groups.
-* Confidence intervals are percentile bootstraps over samples. They describe sampling variation
-  of the evaluation set, not variation from retraining, and are therefore optimistic for
+* Confidence intervals are percentile bootstraps over samples, or over whole groups when rows
+  share one (repeated examinations of a person). They describe sampling variation of the
+  evaluation set, not variation from retraining, and are therefore optimistic for
   cross-validated estimates.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterable, Mapping, Sequence, Tuple
+from typing import Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import stats as sps
@@ -35,6 +36,29 @@ def _clean(y_true, y_pred) -> Tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"Length mismatch: {y.shape[0]} observed vs {p.shape[0]} predicted.")
     ok = np.isfinite(y) & np.isfinite(p)
     return y[ok], p[ok]
+
+
+def group_codes(values) -> Optional[np.ndarray]:
+    """One integer per row from a grouping column, or None when no two rows share a value. A missing value is its own group."""
+    if values is None:
+        return None
+    seen: Dict[str, int] = {}
+    codes = np.empty(len(values), dtype=np.int64)
+    for i, value in enumerate(np.asarray(values, dtype=object)):
+        key = str(value).strip()
+        if value is None or key.lower() in ("", "nan", "none", "<na>"):
+            key = f"\0row {i}"
+        codes[i] = seen.setdefault(key, len(seen))
+    return codes if len(seen) < codes.size else None
+
+
+def bootstrap_indices(rng, n: int, codes: Optional[np.ndarray] = None) -> np.ndarray:
+    """Row numbers of one bootstrap replicate: rows drawn with replacement, or whole groups when ``codes`` is given."""
+    if codes is None:
+        return rng.integers(0, n, n)
+    units = int(codes.max()) + 1
+    drawn = np.bincount(rng.integers(0, units, units), minlength=units)
+    return np.repeat(np.arange(n), drawn[codes])
 
 
 def _safe_corr(a: np.ndarray, b: np.ndarray) -> float:
@@ -83,15 +107,19 @@ def skill_score(mae: float, baseline: float) -> float:
 
 def bootstrap_ci(
     y_true, y_pred, metrics: Sequence[str] = ("mae", "rmse", "r2", "pearson_r"),
-    n_boot: int = 1000, alpha: float = 0.05, seed: int = 0,
+    n_boot: int = 1000, alpha: float = 0.05, seed: int = 0, groups=None,
 ) -> Dict[str, Tuple[float, float]]:
-    """Percentile bootstrap CIs over samples for the named metrics."""
+    """Percentile bootstrap CIs for the named metrics, over samples, or over whole groups when ``groups`` repeat."""
+    if groups is not None:
+        both = np.isfinite(np.asarray(y_true, dtype=float).ravel()) & np.isfinite(np.asarray(y_pred, dtype=float).ravel())
+        groups = np.asarray(groups, dtype=object)[both]
     y, p = _clean(y_true, y_pred)
     n = y.size
+    codes = group_codes(groups)
     rng = np.random.default_rng(seed)
     draws = {m: np.empty(n_boot) for m in metrics}
     for b in range(n_boot):
-        idx = rng.integers(0, n, n)
+        idx = bootstrap_indices(rng, n, codes)
         yb, pb = y[idx], p[idx]
         err = pb - yb
         for m in metrics:
@@ -148,8 +176,12 @@ def binned_errors(y_true, y_pred, edges: Sequence[float], min_n: int = 5) -> lis
     return rows
 
 
-def paired_comparison(y_true, pred_a, pred_b, n_boot: int = 2000, alpha: float = 0.05, seed: int = 0) -> Dict[str, float]:
-    """Compare two predictors on the same samples: mean(|e_a|) - mean(|e_b|), bootstrap CI, Wilcoxon p."""
+def paired_comparison(y_true, pred_a, pred_b, n_boot: int = 2000, alpha: float = 0.05, seed: int = 0,
+                      groups=None) -> Dict[str, float]:
+    """Compare two predictors on the same samples: mean(|e_a|) - mean(|e_b|), bootstrap CI, Wilcoxon p.
+
+    When ``groups`` repeat, the bootstrap draws whole groups and the Wilcoxon test compares one mean difference per group.
+    """
     y = np.asarray(y_true, dtype=float)
     a = np.asarray(pred_a, dtype=float)
     b = np.asarray(pred_b, dtype=float)
@@ -158,12 +190,14 @@ def paired_comparison(y_true, pred_a, pred_b, n_boot: int = 2000, alpha: float =
     n = d.size
     if n < 5:
         raise ValueError("Need at least 5 paired samples to compare models.")
+    codes = None if groups is None else group_codes(np.asarray(groups, dtype=object)[ok])
     rng = np.random.default_rng(seed)
-    boots = np.array([d[rng.integers(0, n, n)].mean() for _ in range(n_boot)])
-    if np.allclose(d, 0):
+    boots = np.array([d[bootstrap_indices(rng, n, codes)].mean() for _ in range(n_boot)])
+    units = d if codes is None else np.bincount(codes, weights=d) / np.bincount(codes)
+    if np.allclose(units, 0):
         p_val = 1.0
     else:
-        p_val = float(sps.wilcoxon(d, zero_method="wilcox").pvalue)
+        p_val = float(sps.wilcoxon(units, zero_method="wilcox").pvalue)
     return {
         "n": float(n),
         "mae_a": float(np.mean(np.abs(a[ok] - y[ok]))),
@@ -195,6 +229,22 @@ def corrected_resampled_ttest(diffs, test_train_ratio: float) -> Dict[str, float
                 "p_value": 0.0 if mean != 0 else 1.0}
     t = mean / math.sqrt((1.0 / j + test_train_ratio) * var)
     return {"mean_diff": mean, "t": float(t), "df": float(j - 1), "p_value": float(2.0 * sps.t.sf(abs(t), j - 1))}
+
+
+def holm_adjust(p_values: Sequence[float]) -> list:
+    """Holm's step-down adjustment for a family of p values (Holm, 1979).
+
+    Controls the chance of one or more false positives in the family without assuming independence. Entries that are None or
+    NaN stay None and do not count towards the family size.
+    """
+    p = [float("nan") if v is None else float(v) for v in p_values]
+    order = sorted((i for i, v in enumerate(p) if math.isfinite(v)), key=lambda i: p[i])
+    out: list = [None] * len(p)
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (len(order) - rank) * p[i]))
+        out[i] = running
+    return out
 
 
 def conformal_quantile(abs_residuals: Iterable[float], alpha: float = 0.1) -> float:

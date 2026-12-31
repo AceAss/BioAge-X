@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import importlib.util
-import io
 import logging
 import os
 import threading
@@ -19,7 +18,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 import numpy as np
@@ -36,6 +35,7 @@ from starlette.staticfiles import StaticFiles
 from bioage import __version__, paths, runs
 from bioage.benchmarks import clocks
 from bioage.data import catalog
+from bioage.data.csvio import ID_COLUMNS, prediction_columns, read_table
 from bioage.data.upload import MAX_BYTES, dataset_from_csv
 from bioage.evaluation.leakage import audit_dataset
 from bioage.evaluation.protocol import ValidationConfig
@@ -110,7 +110,7 @@ class Guard(BaseHTTPMiddleware):
 
 # -------------------------------------------------------------------------------------------- jobs
 class BuildJobs:
-    """Dataset builds (downloads can take minutes) run in a small thread pool and are polled by the UI."""
+    """Dataset builds and follow-up linking (downloads can take minutes) run in a small thread pool and are polled by the UI."""
 
     def __init__(self) -> None:
         self._jobs: Dict[str, Dict[str, Any]] = {}
@@ -118,6 +118,13 @@ class BuildJobs:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bioage-build")
 
     def submit(self, source_id: str, refresh: bool) -> Dict[str, Any]:
+        return self._start(source_id, lambda progress: catalog.build_source(source_id, refresh=refresh, progress=progress).id)
+
+    def submit_follow_up(self, dataset_id: str, refresh: bool) -> Dict[str, Any]:
+        return self._start(f"outcomes:{dataset_id}", lambda progress: catalog.link_mortality(dataset_id, refresh=refresh, progress=progress).id)
+
+    def _start(self, source_id: str, task: Callable[[Any], str]) -> Dict[str, Any]:
+        """Run ``task(progress)`` in the pool; it returns the id of the dataset it made or changed."""
         with self._lock:
             for j in self._jobs.values():
                 if j["source_id"] == source_id and j["state"] in ("queued", "running"):
@@ -127,7 +134,7 @@ class BuildJobs:
             self._jobs[job["job_id"]] = job
             for old in sorted(self._jobs.values(), key=lambda j: j["started_at"])[:-50]:
                 self._jobs.pop(old["job_id"], None)
-        self._pool.submit(self._run, job["job_id"], refresh)
+        self._pool.submit(self._run, job["job_id"], task)
         return dict(job)
 
     def _update(self, job_id: str, **kw: Any) -> None:
@@ -135,14 +142,14 @@ class BuildJobs:
             if job_id in self._jobs:
                 self._jobs[job_id].update(kw)
 
-    def _run(self, job_id: str, refresh: bool) -> None:
+    def _run(self, job_id: str, task: Callable[[Any], str]) -> None:
         src = self._jobs[job_id]["source_id"]
         self._update(job_id, state="running", message="Starting")
         try:
-            ds = catalog.build_source(src, refresh=refresh, progress=lambda m, f: self._update(job_id, message=m, fraction=f if f is not None else 0.0))
-            self._update(job_id, state="completed", message="Ready", fraction=1.0, dataset_id=ds.id)
+            ds_id = task(lambda m, f: self._update(job_id, message=m, fraction=f if f is not None else 0.0))
+            self._update(job_id, state="completed", message="Ready", fraction=1.0, dataset_id=ds_id)
         except Exception as exc:  # noqa: BLE001 - reported to the user, details stay in the server log
-            log.warning("build of %s failed: %s", src, exc)
+            log.warning("job %s failed: %s", src, exc)
             self._update(job_id, state="failed", error=_clean(f"{type(exc).__name__}: {exc}"), message="Failed")
 
     def get(self, job_id: str) -> Dict[str, Any]:
@@ -249,6 +256,18 @@ async def dataset_build(request: Request):
     return ok(request.app.state.jobs.submit(src, bool(body.get("refresh"))), 202)
 
 
+async def dataset_outcomes(request: Request):
+    """Link NCHS mortality follow-up to a saved NHANES dataset, as a background job."""
+    ds_id = request.path_params["dataset_id"]
+    if not catalog.valid_dataset_id(ds_id):
+        raise ApiError(400, "invalid_dataset_id", "Invalid dataset id.")
+    body = await _body(request) if await request.body() else {}   # ``refresh`` is the only field, so no body is fine
+    if not _dataset_summary(ds_id).get("mortality_linkable"):
+        raise ApiError(400, "not_linkable", "Mortality linkage is available for the NHANES datasets that BioAge-X downloads; "
+                                            "for your own data, upload it with follow-up and death columns.")
+    return ok(request.app.state.jobs.submit_follow_up(ds_id, bool(body.get("refresh"))), 202)
+
+
 async def job_status(request: Request):
     return ok(request.app.state.jobs.get(request.path_params["job_id"]))
 
@@ -261,13 +280,16 @@ async def dataset_upload(request: Request):
     if up is None or not hasattr(up, "read"):
         raise ApiError(400, "no_file", "Choose a CSV file to upload.")
     data = await up.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:   # the request-size check above allows for multipart overhead, so check the file itself too
+        raise ApiError(413, "too_large", f"The file is larger than the {MAX_BYTES // 2**20} MB limit.")
 
     def f(k):
         return (str(form.get(k)).strip() or None) if form.get(k) is not None else None
 
     def build():
         ds = dataset_from_csv(data, name=f("name") or "", age_column=f("age_column") or "age", id_column=f("id_column"), sex_column=f("sex_column"),
-                              group_column=f("group_column"), modality=f("modality"), filename=Path(up.filename or "upload.csv").name[:80])
+                              group_column=f("group_column"), modality=f("modality"), filename=Path(up.filename or "upload.csv").name[:80],
+                              followup_column=f("followup_column"), event_column=f("event_column"), followup_unit=f("followup_unit") or "months")
         catalog.save_dataset(ds)
         return ds.id
 
@@ -384,8 +406,8 @@ async def run_csv(request: Request):
     return Response(p.read_bytes(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="bioage-{rid}-predictions.csv"'})
 
 
-def _apply(bundle, df: pd.DataFrame, ages: Optional[Any]) -> Dict[str, Any]:
-    warns = bundle.check_inputs(df)
+def _apply(bundle, df: pd.DataFrame, ages: Optional[Any], ids: Optional[Any] = None, notes: Sequence[str] = ()) -> Dict[str, Any]:
+    warns = list(notes) + bundle.check_inputs(df)
     out = bundle.predict(df, ages)
     note = None
     if bundle.dataset_kind != "real":
@@ -394,7 +416,15 @@ def _apply(bundle, df: pd.DataFrame, ages: Optional[Any]) -> Dict[str, Any]:
     return {"model": {"id": bundle.model_id, "label": zoo.MODELS[bundle.model_id].label, "dataset_id": bundle.dataset_id, "dataset_kind": bundle.dataset_kind,
                       "interval_alpha": bundle.interval["alpha"], "interval_half_width": bundle.interval["half_width"],
                       "cv_mae": bundle.cv_summary.get("mae")},
-            "warnings": warns, "data_note": note, "predictions": out.reset_index(drop=True).to_dict(orient="records")}
+            "warnings": warns, "data_note": note, "predictions": _records(out, ids)}
+
+
+def _records(out: pd.DataFrame, ids: Optional[Any]) -> List[Dict[str, Any]]:
+    """One object per prediction, with the person's own id first when there is one."""
+    records = out.reset_index(drop=True).to_dict(orient="records")
+    if ids is None:
+        return records
+    return [{"id": None if pd.isna(i) else str(i), **r} for i, r in zip(ids, records)]
 
 
 async def predict(request: Request):
@@ -406,10 +436,18 @@ async def predict(request: Request):
     if len(rows) > MAX_PREDICT_ROWS:
         raise ApiError(413, "too_many_rows", f"At most {MAX_PREDICT_ROWS} rows per request.")
 
+    if ages is not None and ages != []:
+        if not isinstance(ages, list) or len(ages) != len(rows) or not all(
+                a is None or (isinstance(a, (int, float)) and not isinstance(a, bool) and 0 <= a <= 120) for a in ages):
+            raise ApiError(400, "invalid_ages", "ages must be a list with one number from 0 to 120, or null, for each row.")
+
     def work():
         bundle = get_bundle(rid)
         df = pd.DataFrame(rows)
-        return _apply(bundle, df, ages if isinstance(ages, list) and ages and not any(a is None for a in ages) else None)
+        known = ages is not None and any(a is not None for a in ages)
+        # an "id" sent with a row comes back with its prediction, unless the model happens to have a feature of that name
+        ids = [r.get("id") for r in rows] if "id" not in bundle.feature_names and any(r.get("id") is not None for r in rows) else None
+        return _apply(bundle, df, np.array([np.nan if a is None else a for a in ages], dtype=float) if known else None, ids)
 
     return ok(await run_in_threadpool(work))
 
@@ -426,16 +464,16 @@ async def predict_csv(request: Request):
     if len(data) > MAX_PREDICT_CSV_BYTES:
         raise ApiError(413, "too_large", "The file is larger than 20 MB.")
     age_col = (str(form.get("age_column") or "").strip()) or None
+    id_col = (str(form.get("id_column") or "").strip()) or None
 
     def work():
-        df = pd.read_csv(io.BytesIO(data))
-        df.columns = [str(c).strip() for c in df.columns]
+        df, notes = read_table(data, nrows=MAX_PREDICT_ROWS * 4 + 1, text_columns=[id_col] if id_col else ID_COLUMNS)
         if len(df) > MAX_PREDICT_ROWS * 4:
             raise ValueError(f"At most {MAX_PREDICT_ROWS * 4} rows per file.")
-        ages = pd.to_numeric(df[age_col], errors="coerce").to_numpy() if age_col and age_col in df.columns else None
-        if ages is not None and np.isnan(ages).any():
-            ages = None
-        return _apply(get_bundle(rid), df, ages)
+        ids_from, ages, age_notes = prediction_columns(df, id_col, age_col)
+        out = _apply(get_bundle(rid), df, ages, df[ids_from] if ids_from else None, notes + age_notes)
+        out["id_column"] = ids_from
+        return out
 
     return ok(await run_in_threadpool(work))
 
@@ -497,6 +535,7 @@ def create_app() -> Starlette:
         Route("/api/datasets", datasets), Route("/api/datasets/build", dataset_build, methods=["POST"]),
         Route("/api/datasets/upload", dataset_upload, methods=["POST"]),
         Route("/api/datasets/{dataset_id}", dataset_detail), Route("/api/datasets/{dataset_id}", dataset_delete, methods=["DELETE"]),
+        Route("/api/datasets/{dataset_id}/outcomes", dataset_outcomes, methods=["POST"]),
         Route("/api/jobs/{job_id}", job_status), Route("/api/audit", audit, methods=["POST"]),
         Route("/api/models", models), Route("/api/clocks", clock_list),
         Route("/api/runs", runs_list), Route("/api/runs", runs_create, methods=["POST"]),

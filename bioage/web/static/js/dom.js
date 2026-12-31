@@ -27,9 +27,12 @@ export function append(el, kids) {
 
 export const clear = (el) => { el.replaceChildren(); return el; };
 
+// A value that rounds to zero is shown as "0.00", never "-0.00", which would read as a direction that is not there.
+const fixed = (x, d) => x.toFixed(d).replace(/^-(0(\.0*)?)$/, "$1");
+
 export const fmt = {
-  num: (x, d = 1) => (x == null || !Number.isFinite(x) ? "n/a" : x.toFixed(d)),
-  pct: (x, d = 0) => (x == null || !Number.isFinite(x) ? "n/a" : (x * 100).toFixed(d) + "%"),
+  num: (x, d = 1) => (x == null || !Number.isFinite(x) ? "n/a" : fixed(x, d)),
+  pct: (x, d = 0) => (x == null || !Number.isFinite(x) ? "n/a" : fixed(x * 100, d) + "%"),
   p: (p) => (p == null || !Number.isFinite(p) ? "n/a" : p < 0.001 ? "<0.001" : p.toFixed(3)),
   when: (iso) => { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? String(iso) : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }); },
   int: (x) => (x == null ? "n/a" : Number(x).toLocaleString()),

@@ -13,7 +13,18 @@ function download(name, text, type = "text/csv") {
   const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
   const a = h("a", { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
-const csvCell = (v) => (v == null ? "" : typeof v === "number" ? String(v) : `"${String(v).replace(/"/g, '""')}"`);
+// Text that a spreadsheet would run as a formula gets a leading apostrophe; the server does the same in its own files.
+const csvCell = (v) => {
+  if (v == null) return "";
+  if (typeof v === "number") return String(v);
+  let t = String(v);
+  if (/^[=+\-@\t\r]/.test(t) && !/^[+-]?(\d+([.,]\d*)?|[.,]\d+)([eE][+-]?\d+)?$/.test(t)) t = `'${t}`;
+  return `"${t.replace(/"/g, '""')}"`;
+};
+const signedYears = (v) => (v == null || !Number.isFinite(v) ? "n/a" : `${v >= 0 ? "+" : ""}${fmt.num(v)}`);
+// One box for everything the server had to say about the input, rather than a stack of boxes.
+const warningBox = (list) => (!list?.length ? null : list.length === 1 ? note("warn", list[0])
+  : note("warn", b("Check these before using the results."), h("ul", null, list.map((w) => h("li", null, w)))));
 
 export async function render(root, ctx) {
   const [runRes, modRes, dsRes] = await Promise.all([api("/runs"), api("/models"), api("/datasets")]);
@@ -114,11 +125,12 @@ export async function render(root, ctx) {
   async function showSingle(out, runId, res, row, age, { feats, units, rng, tr, alpha }) {
     const p = res.predictions[0], lo = p.lower, hi = p.upper, hasInt = Number.isFinite(lo) && Number.isFinite(hi), kids = [];
     kids.push(h("h2", null, "Result"));
-    for (const w of res.warnings || []) kids.push(note("warn", w));
+    if (res.warnings?.length) kids.push(warningBox(res.warnings));
+    if (!p.plausible_prediction) kids.push(note("bad", b("This result does not make sense. "), "The predicted age is outside 0 to 130 years, so the values are not what the model expects. Check the units."));
     if (p.n_features_outside_training_range > 0) kids.push(note("warn", b("Outside the training range. "), `${p.n_features_outside_training_range} value${p.n_features_outside_training_range > 1 ? "s are" : " is"} beyond anything the model saw in training, so the prediction may be unreliable. Check the units.`));
     const figs = [["Predicted biological age", [fmt.num(p.predicted_age), h("small", null, " years")]]];
     if (hasInt) figs.push([`${fmt.pct(1 - alpha)} prediction interval`, `${fmt.num(lo)} to ${fmt.num(hi)}`]);
-    if (age != null) figs.push(["Predicted minus actual age", [`${p.acceleration_raw >= 0 ? "+" : ""}${fmt.num(p.acceleration_raw)}`, h("small", null, " years")]], ["Age-adjusted acceleration", [`${p.acceleration_residual >= 0 ? "+" : ""}${fmt.num(p.acceleration_residual)}`, h("small", null, " years")]]);
+    if (age != null) figs.push(["Predicted minus actual age", [signedYears(p.acceleration_raw), h("small", null, " years")]], ["Age-adjusted acceleration", [signedYears(p.acceleration_residual), h("small", null, " years")]]);
     kids.push(h("dl", { class: "figs" }, figs.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))));
     if (hasInt) kids.push(figure(1, ageRuler({ predicted: p.predicted_age, lower: lo, upper: hi, age, trainMin: tr.age_min, trainMax: tr.age_max, alpha }),
       `The dot is the model's estimate and the bar is the ${fmt.pct(1 - alpha)} prediction interval: in validation, that share of unseen people had a true age inside an interval of this width.`));
@@ -155,40 +167,52 @@ export async function render(root, ctx) {
 
   // ------------------------------------------------------------------------------------ many people
   function drawMany(host, runId, meta, { feats }) {
-    const file = h("input", { type: "file", id: "m-file", accept: ".csv,text/csv" }), ageCol = h("input", { type: "text", id: "m-age", placeholder: "Optional, e.g. age" });
+    const file = h("input", { type: "file", id: "m-file", accept: ".csv,.tsv,.txt,text/csv" });
+    const idCol = h("input", { type: "text", id: "m-id", placeholder: "Optional, e.g. SEQN" }), ageCol = h("input", { type: "text", id: "m-age", placeholder: "Optional, e.g. age" });
     const out = h("div", { "aria-live": "polite" }), msg = h("div", { role: "alert" }), go = h("button", { class: "btn primary", type: "submit" }, "Predict for every row");
     const cols = feats.length > 12 ? `${feats.slice(0, 12).join(", ")} and ${feats.length - 12} more` : feats.join(", ");
     host.append(
-      h("p", { class: "prose", style: "margin-top:0" }, `The file needs a header row and one column for each of the ${fmt.int(feats.length)} measurements the model uses, named exactly as below. Other columns are ignored.`),
+      h("p", { class: "prose", style: "margin-top:0" }, `The file needs a header row and one column for each of the ${fmt.int(feats.length)} measurements the model uses, named exactly as below. Other columns are ignored. Commas, semicolons or tabs can separate the columns, and decimal commas are understood.`),
       h("details", { class: "adv" }, h("summary", null, "Required columns"), h("p", { class: "small", style: "max-width:78ch" }, h("code", null, cols)),
-        h("button", { class: "btn small", type: "button", onclick: () => download(`bioage-template-${runId}.csv`, `${[...feats, "age"].join(",")}\n`) }, "Download an empty template")),
+        h("button", { class: "btn small", type: "button", onclick: () => download(`bioage-template-${runId}.csv`, `${["id", ...feats, "age"].map(csvCell).join(",")}\n`) }, "Download an empty template")),
       h("form", { class: "form", novalidate: true, onsubmit: async (e) => {
         e.preventDefault(); msg.replaceChildren(); out.replaceChildren();
         if (!file.files[0]) { msg.append(note("bad", "Choose a CSV file first.")); return; }
         go.disabled = true; go.textContent = "Predicting";
-        const fd = new FormData(); fd.append("file", file.files[0]); if (ageCol.value.trim()) fd.append("age_column", ageCol.value.trim());
+        const fd = new FormData(); fd.append("file", file.files[0]);
+        if (idCol.value.trim()) fd.append("id_column", idCol.value.trim());
+        if (ageCol.value.trim()) fd.append("age_column", ageCol.value.trim());
         try { showMany(out, runId, await api(`/runs/${runId}/predict-csv`, { method: "POST", form: fd }), meta); }
         catch (err) { msg.append(note("bad", err.message)); } finally { go.disabled = false; go.textContent = "Predict for every row"; }
       } },
         h("label", { for: "m-file" }, "CSV file", h("span", { class: "hint" }, "Up to 20 MB.")), file,
-        h("label", { for: "m-age" }, "Age column", h("span", { class: "hint" }, "Adds age acceleration to the results.")), ageCol,
+        h("label", { for: "m-id" }, "ID column", h("span", { class: "hint" }, "Copied to the results so you can match them to people. id, sample_id and SEQN are found automatically.")), idCol,
+        h("label", { for: "m-age" }, "Age column", h("span", { class: "hint" }, "Adds age acceleration to the results. A column named age is found automatically.")), ageCol,
         h("div", { style: "grid-column:1/-1" }, go)), msg, out);
   }
 
   function showMany(out, runId, res, meta) {
-    const rows = res.predictions, n = rows.length, hasAge = rows.length && rows[0].chronological_age != null, kids = [h("h2", null, "Results")];
-    for (const w of res.warnings || []) kids.push(note("warn", w));
+    const rows = res.predictions, n = rows.length, hasAge = rows.some((r) => r.chronological_age != null), hasId = n > 0 && "id" in rows[0], kids = [h("h2", null, "Results")];
+    const idHead = hasId ? res.id_column || "ID" : "Row", idOf = (r, i) => (hasId ? r.id ?? "" : i + 1);
+    if (res.warnings?.length) kids.push(warningBox(res.warnings));
     const outside = rows.filter((r) => r.n_features_outside_training_range > 0).length, missing = rows.filter((r) => r.n_features_missing > 0).length;
+    const nonsense = rows.filter((r) => !r.plausible_prediction).length;
     const pa = rows.map((r) => r.predicted_age).filter(Number.isFinite), mean = pa.reduce((x, y) => x + y, 0) / (pa.length || 1);
     const rowsOf = (k) => `${fmt.int(k)} row${k === 1 ? "" : "s"}`;
     kids.push(h("p", { class: "prose" }, `Predicted ages for `, b(rowsOf(n)), `, averaging ${fmt.num(mean)} years. `, outside ? `${rowsOf(outside)} ${outside === 1 ? "has" : "have"} at least one value outside the training range. ` : "", missing ? `${rowsOf(missing)} ${missing === 1 ? "has" : "have"} missing values, replaced by training medians.` : ""));
-    if (pa.length > 1) kids.push(figure(1, histogram(pa, 16, "Predicted age (years)"), "Distribution of predicted ages in the file."));
-    if (hasAge) kids.push(figure(2, scatter(rows.map((r) => r.chronological_age), rows.map((r) => r.predicted_age), { pointLabel: "Person in the file" }), "Predicted against the age supplied in the file."));
-    const head = ["Row", "Predicted age", "Interval", ...(hasAge ? ["Actual age", "Age-adjusted acceleration"] : []), "Outside range", "Missing"];
-    const fmtRow = (r, i) => [String(i + 1), fmt.num(r.predicted_age), Number.isFinite(r.lower) ? `${fmt.num(r.lower)} to ${fmt.num(r.upper)}` : "n/a", ...(hasAge ? [fmt.num(r.chronological_age), `${r.acceleration_residual >= 0 ? "+" : ""}${fmt.num(r.acceleration_residual)}`] : []), String(r.n_features_outside_training_range), String(r.n_features_missing)];
-    kids.push(h("h3", null, n > 25 ? "First 25 rows" : "All rows"), table(head, rows.slice(0, 25).map(fmtRow), { numeric: head.map((_, i) => i).filter((i) => i !== 2) }));
-    const keys = ["predicted_age", "lower", "upper", ...(hasAge ? ["chronological_age", "acceleration_raw", "acceleration_residual"] : []), "n_features_outside_training_range", "n_features_missing"];
-    kids.push(h("button", { class: "btn", type: "button", onclick: () => download(`bioage-predictions-${runId}.csv`, `row,${keys.join(",")}\n${rows.map((r, i) => [i + 1, ...keys.map((k) => csvCell(Number.isFinite(r[k]) ? +r[k].toFixed(4) : r[k]))].join(",")).join("\n")}\n`) }, "Download all results (CSV)"));
+    if (nonsense) kids.push(note("bad", `${rowsOf(nonsense)} ${nonsense === 1 ? "has" : "have"} a predicted age outside 0 to 130 years. Check the units in those rows.`));
+    let fig = 1;
+    if (pa.length > 1) kids.push(figure(fig++, histogram(pa, 16, "Predicted age (years)"), "Distribution of predicted ages in the file."));
+    if (hasAge) {
+      const known = rows.filter((r) => r.chronological_age != null);
+      kids.push(figure(fig++, scatter(known.map((r) => r.chronological_age), known.map((r) => r.predicted_age), { pointLabel: "Person in the file" }), "Predicted against the age supplied in the file."));
+    }
+    const head = [idHead, "Predicted age", "Interval", ...(hasAge ? ["Actual age", "Age-adjusted acceleration"] : []), "Outside range", "Missing"];
+    const fmtRow = (r, i) => [String(idOf(r, i)), fmt.num(r.predicted_age), Number.isFinite(r.lower) ? `${fmt.num(r.lower)} to ${fmt.num(r.upper)}` : "n/a", ...(hasAge ? [fmt.num(r.chronological_age), signedYears(r.acceleration_residual)] : []), String(r.n_features_outside_training_range), String(r.n_features_missing)];
+    kids.push(h("h3", null, n > 25 ? "First 25 rows" : "All rows"), table(head, rows.slice(0, 25).map(fmtRow), { numeric: head.map((_, i) => i).filter((i) => i !== 2 && (i !== 0 || !hasId)), label: "Predictions" }));
+    const keys = ["predicted_age", "lower", "upper", ...(hasAge ? ["chronological_age", "acceleration_raw", "acceleration_residual"] : []), "n_features_outside_training_range", "n_features_missing", "n_implausible_inputs"];
+    const lines = [[csvCell(hasId ? idHead : "row"), ...keys].join(","), ...rows.map((r, i) => [csvCell(idOf(r, i)), ...keys.map((k) => csvCell(Number.isFinite(r[k]) ? +r[k].toFixed(4) : r[k]))].join(","))];
+    kids.push(h("button", { class: "btn", type: "button", onclick: () => download(`bioage-predictions-${runId}.csv`, `${lines.join("\n")}\n`) }, "Download all results (CSV)"));
     out.replaceChildren(...kids);
   }
 }
